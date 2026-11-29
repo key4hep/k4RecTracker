@@ -686,8 +686,9 @@ void ChargeCollector_CCMap::DistributeVoxelCharge(HitMap& hitMap, const float ch
     // Note that size_half = (size-1)/2
     for (int row = row_min; row < row_max; ++row) {
       const int i_v = i_v_origin + row;
-      const float chargeToAdd = m_CCMap.GetWeight(voxI, col, row) * charge;
-      hitMap.FillCharge({i_u, i_v}, chargeToAdd, simHit);
+      const float weight = m_CCMap.GetWeight(voxI, col, row);
+      const float chargeToAdd = weight * charge;
+      hitMap.FillCharge({i_u, i_v}, chargeToAdd, simHit, ChargeSharingVariance(charge, weight));
     }
   }
 }
@@ -725,13 +726,13 @@ void ChargeCollector_Debug::FillHit(const SimHitWrapper& simHit, HitMap& hitMap,
   const float charge = simHit.charge();
   const PixelIndex pixI = Trafo_local_pixI(pos_local, m_digitizer.PixelPitch(), m_digitizer.PixelCount());
 
-  hitMap.FillCharge(pixI, 0.5 * charge, simHit);
+  hitMap.FillCharge(pixI, 0.5 * charge, simHit, ChargeSharingVariance(charge, 0.5));
   if (pixI[0] + 1 < static_cast<int>(m_digitizer.PixelCount()[0]))
-    hitMap.FillCharge({pixI[0] + 1, pixI[1]}, 0.3 * charge, simHit);
+    hitMap.FillCharge({pixI[0] + 1, pixI[1]}, 0.3 * charge, simHit, ChargeSharingVariance(charge, 0.3));
   if (pixI[1] + 1 < static_cast<int>(m_digitizer.PixelCount()[1]))
-    hitMap.FillCharge({pixI[0], pixI[1] + 1}, 0.1 * charge, simHit);
+    hitMap.FillCharge({pixI[0], pixI[1] + 1}, 0.1 * charge, simHit, ChargeSharingVariance(charge, 0.1));
   if (pixI[1] + 2 < static_cast<int>(m_digitizer.PixelCount()[1]))
-    hitMap.FillCharge({pixI[0], pixI[1] + 2}, 0.1 * charge, simHit);
+    hitMap.FillCharge({pixI[0], pixI[1] + 2}, 0.1 * charge, simHit, ChargeSharingVariance(charge, 0.1));
 
   if (m_digitizer.msgLevel() <= MSG::VERBOSE) {
     m_digitizer.verbose() << "     - Filling pixels for SimHit at local position (" << pos_local.x() << ", "

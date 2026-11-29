@@ -9,6 +9,7 @@
 #include <Parsers/Primitives.h>
 #include <array>
 #include <edm4hep/Vector3d.h>
+#include <random>
 
 namespace VTXdigi_tools {
 
@@ -238,7 +239,7 @@ HitMap::HitMap(std::array<size_t, 2> pixelCount) : m_pixCount(pixelCount) {
   m_pixels.reserve(pixelCount[0] * pixelCount[1] / inverseOccupancy); // avoid too many reallocations
 }
 
-void HitMap::FillCharge(PixelIndex pixI, float charge, const SimHitWrapper& simHitWrapper) {
+void HitMap::FillCharge(PixelIndex pixI, float charge, const SimHitWrapper& simHitWrapper, float variance) {
   if (charge < 1.e-6f)
     return; // skip very small charge additions for performance (this is NECESSARY to skip in-pix bins with weight ~0)
   if (_OutOfBounds(pixI)) [[unlikely]]
@@ -248,7 +249,22 @@ void HitMap::FillCharge(PixelIndex pixI, float charge, const SimHitWrapper& simH
 
   auto [iter, inserted] = m_pixels.try_emplace(pixI, Pixel(pixI));
   iter->second.charge += charge;
+  iter->second.chargeVariance += variance;
   iter->second.simHits.insert(&simHitWrapper);
+}
+
+void HitMap::ApplySharingFluctuations(TRandom3& randomGen) {
+  auto pixelIter = m_pixels.begin();
+  while (pixelIter != m_pixels.end()) {
+    pixelIter->second.charge =
+        SampleMatchedBinomial(pixelIter->second.charge, pixelIter->second.chargeVariance, randomGen);
+    pixelIter->second.chargeVariance = 0.f;
+
+    if (pixelIter->second.charge <= 0.f)
+      pixelIter = m_pixels.erase(pixelIter); // no charge carrier reached this pixel
+    else
+      ++pixelIter;
+  }
 }
 
 void HitMap::ApplyChargeSmearing(const float sigma, TRandom3& randomGen) {
@@ -303,6 +319,39 @@ float HitMap::GetTotalCharge() const {
 inline bool HitMap::_OutOfBounds(PixelIndex pixI) const {
   return (pixI[0] < 0 || pixI[0] >= static_cast<int>(m_pixCount[0]) || pixI[1] < 0 ||
           pixI[1] >= static_cast<int>(m_pixCount[1]));
+}
+
+/* -- Charge-sharing fluctuations -- */
+
+namespace {
+  /** @brief Wraps TRandom3 as a C++ UniformRandomBitGenerator, so that std::binomial_distribution (O(1) per draw) can
+   * be used with the event's TRandom3. TRandom3::Binomial() loops over all n trials, which is too slow for n ~ 1000. */
+  struct TRandom3BitGenerator {
+    using result_type = uint32_t;
+    TRandom3& randomGen;
+    static constexpr result_type min() { return 0u; }
+    static constexpr result_type max() { return 0xFFFFFFFEu; } // TRandom3::Integer(imax) returns [0, imax-1]
+    result_type operator()() { return randomGen.Integer(0xFFFFFFFFu); }
+  };
+} // namespace
+
+float SampleMatchedBinomial(const float mean, const float variance, TRandom3& randomGen) {
+  if (mean <= 0.f)
+    return 0.f;
+
+  const double p = 1.0 - static_cast<double>(variance) / mean; // charge-weighted mean collection probability
+  if (p >= 1.0 - 1e-12)
+    return mean; // no variance
+  if (p < 1e-6)
+    return static_cast<float>(randomGen.Poisson(mean)); // binomial limit, avoids huge n
+
+  // round n stochastically to a neighbouring integer, such that the mean is preserved
+  const double n = mean / p;
+  const long n_int = static_cast<long>(n) + (randomGen.Rndm() < n - std::floor(n) ? 1 : 0);
+
+  TRandom3BitGenerator bitGen{randomGen};
+  std::binomial_distribution<long> binomial(n_int, p);
+  return static_cast<float>(binomial(bitGen));
 }
 
 /* -- Clusterization -- */

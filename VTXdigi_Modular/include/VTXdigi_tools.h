@@ -28,6 +28,8 @@ struct VTXdigi_Modular; // forward declaration
 namespace VTXdigi_tools {
 
 constexpr float kChargePerkeV = 273.97f; // in electrons, for silicon (1 eh-pair ~ 3.65 eV)
+constexpr float kFanoFactor = 0.115f;    // Fano factor for silicon (Allpix Squared default, from
+                                         // https://journals.aps.org/prb/abstract/10.1103/PhysRevB.22.5565)
 
 constexpr double kSensorBoundaryTolerance =
     0.01; // in mm, tolerance for simHits that are just outside the sensor volume. Hits outside the tolerance are
@@ -117,15 +119,17 @@ MCParticleLevel ComputeMCParticleLevel(const edm4hep::SimTrackerHit& simTrackerH
 /** @brief A pixel in the hit map. Can have multiple contributing simHits */
 struct Pixel {
   float charge;
+  float chargeVariance; // variance of the collected charge from charge-sharing & Fano fluctuations, summed over all
+                        // contributing depositions. Consumed by HitMap::ApplySharingFluctuations().
   std::unordered_set<const SimHitWrapper*> simHits;
   PixelIndex index; // This info is saved in (a) the map key, and (b) here inside the Pixel object. This is inefficient.
                     // But it makes the code a bit nicer not having to pass the index around separately.
 
-  Pixel(PixelIndex pix) : charge(0.f), index(pix) {
+  Pixel(PixelIndex pix) : charge(0.f), chargeVariance(0.f), index(pix) {
     simHits.reserve(
         2); // avoid too many reallocations, will rarely see more than 2 simTrackerHits contributing to the same pixel
   }
-  Pixel() : charge(0.f), index({-1, -1}) {
+  Pixel() : charge(0.f), chargeVariance(0.f), index({-1, -1}) {
     simHits.reserve(
         2); // avoid too many reallocations, will rarely see more than 2 simTrackerHits contributing to the same pixel
   }
@@ -180,8 +184,15 @@ class HitMap {
 public:
   HitMap(std::array<size_t, 2> pixCount);
 
-  /** @brief Add charge and a simHit to a pixel */
-  void FillCharge(PixelIndex pixI, float charge, const SimHitWrapper& simHitWrapper);
+  /** @brief Add charge and a simHit to a pixel
+   * @param variance variance of the added charge (see ChargeSharingVariance()). Accumulated per pixel, consumed by
+   * ApplySharingFluctuations(). */
+  void FillCharge(PixelIndex pixI, float charge, const SimHitWrapper& simHitWrapper, float variance = 0.f);
+
+  /** @brief Replace each pixel's charge by a random draw with the accumulated mean and variance (see
+   * SampleMatchedBinomial()). Pixels that end up with zero charge are erased.
+   * @note Call after all simHits on the sensor are filled, and before charge smearing and threshold. */
+  void ApplySharingFluctuations(TRandom3& randomGen);
 
   /** @brief For each pixel with charge, vary the charge by an amount drawn from the supplied random generator */
   void ApplyChargeSmearing(const float sigma, TRandom3& randomGen);
@@ -218,6 +229,21 @@ private:
   /** @brief Returns true if the pixel is out of bounds */
   inline bool _OutOfBounds(PixelIndex pixI) const;
 }; // class HitMap
+
+/* -- Charge-sharing fluctuations -- */
+
+/** @brief Variance of the charge a pixel collects from one deposition of (real-valued) charge q, given the pixel's
+ * collection probability f (CCMap entry).
+ * @note Multinomial sharing of the carriers, q*f*(1-f), plus carrier generation (Fano) fluctuations, f^2*F*q.
+ * Inline because it is called in the hottest loop (ChargeCollector_CCMap::DistributeVoxelCharge()). */
+inline float ChargeSharingVariance(const float q, const float f) { return q * f * (1.f - f * (1.f - kFanoFactor)); }
+
+/** @brief Draw a pixel charge with the given mean and variance from a binomial with matched moments: p = 1 -
+ * variance/mean, n = mean/p, with n rounded stochastically to a neighbouring integer (preserves the mean, adds a
+ * variance < 0.25 e^2).
+ * @note Requires 0 <= variance <= mean. Returns mean unchanged if variance ~ 0, draws Poisson(mean) if p < 1e-6.
+ * @note Per-pixel mean and variance are exact, correlations between pixels are neglected. */
+float SampleMatchedBinomial(const float mean, const float variance, TRandom3& randomGen);
 
 /* -- helpers -- */
 

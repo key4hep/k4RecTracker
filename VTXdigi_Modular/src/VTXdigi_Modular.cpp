@@ -19,6 +19,7 @@ VTXdigi_Modular::VTXdigi_Modular(const std::string& name, ISvcLocator* svcLoc)
                         KeyValues("SimTrkHitRelationsCollection", {"UNDEFINED_SimTrkHitRelationsCollection"})}) {
   info() << "Constructed successfully" << endmsg;
 }
+
 StatusCode VTXdigi_Modular::initialize() {
   info() << "INITIALIZING VTXdigi_Modular..." << endmsg;
 
@@ -149,6 +150,12 @@ VTXdigi_Modular::operator()(const edm4hep::SimTrackerHitCollection& simTrackerHi
         FillHistograms_perSimHit(simHit);
     }
 
+    if (m_debugHistograms.value())
+      for (const auto& [pixI, pixel] : hitMap.Hits())
+        FillHistograms_fromChargeCollector_perPixel(volumeID, pixel);
+
+    if (m_sharingFluctuations.value())
+      hitMap.ApplySharingFluctuations(randomGen); // must come before charge smearing & threshold
     if (m_smearing_charge.value() > 0.f)
       hitMap.ApplyChargeSmearing(m_smearing_charge.value(), randomGen);
     if (m_threshold.value() > 0.f)
@@ -200,6 +207,10 @@ void VTXdigi_Modular::InitServicesAndGeometry() {
                  "for every pixel in the detector for every event would be INCREDIBLY slow. A work-around to simulate "
                  "random pixels firing might be implemented in another algorith)."
               << endmsg;
+  if (m_sharingFluctuations.value())
+    info() << "Charge-sharing fluctuations enabled (Fano factor " << VTXdigi_tools::kFanoFactor << ")." << endmsg;
+  else
+    info() << "Charge-sharing fluctuations disabled (charge is shared algebraically)." << endmsg;
   if (m_smearing_time.value() < 0.f)
     throw GaudiException("Time smearing sigma " + std::to_string(m_smearing_time.value()) + " ns is negative.",
                          "VTXdigi_Modular::InitServicesAndGeometry()", StatusCode::FAILURE);
@@ -635,6 +646,10 @@ void VTXdigi_Modular::InitHistograms() {
   Gaudi::Accumulators::Axis<float> axis_clusterSize{60, 0.5f, 60.5f};
   Gaudi::Accumulators::Axis<float> axis_E{1000, 0, static_cast<float>(m_sensorActiveThickness) * 2000.f};
   Gaudi::Accumulators::Axis<float> axis_charge{1000, 0, static_cast<float>(m_sensorActiveThickness) * 500000.f};
+  Gaudi::Accumulators::Axis<float> axis_pixelCharge{200, 0.f, 2000.f}; // fine binning around the threshold
+  Gaudi::Accumulators::Axis<float> axis_pixelChargeVariance{1000, 0.f, 10000.f};
+  Gaudi::Accumulators::Axis<float> axis_pixelChargeSigma{400, 0.f, 100.f};
+  Gaudi::Accumulators::Axis<float> axis_pixelChargeRelativeSigma{200, 0.f, 2.f};
   Gaudi::Accumulators::Axis<float> axis_particleE{1000, 0, 10.f}; // GeV
   Gaudi::Accumulators::Axis<float> axis_momentum_keV{10000, 0.f, 1000.f};
   Gaudi::Accumulators::Axis<float> axis_momentum_MeV{10000, 0.f, 1000.f};
@@ -1079,6 +1094,27 @@ void VTXdigi_Modular::InitHistograms() {
                 ";Energy [GeV];Entries",
             axis_particleE});
 
+    hist1d.at(hist1d_pixel_chargeVariance)
+        .reset(new Gaudi::Accumulators::StaticHistogram<1, Gaudi::Accumulators::atomicity::full, float>{
+            this, "Layer" + std::to_string(layer) + "/pixel_charge_variance",
+            "Variance of the charge collected per pixel due to carrier fluctuations - Layer " + std::to_string(layer) +
+                ";Variance [e^{2}];Entries",
+            axis_pixelChargeVariance});
+    hist1d.at(hist1d_pixel_chargeSigma)
+        .reset(new Gaudi::Accumulators::StaticHistogram<1, Gaudi::Accumulators::atomicity::full, float>{
+            this, "Layer" + std::to_string(layer) + "/pixel_charge_stdDev",
+            "Standard deviation (sqrt variance) of the charge collected per pixel due to carrier fluctuations - "
+            "Layer " +
+                std::to_string(layer) + ";#sigma [e-];Entries",
+            axis_pixelChargeSigma});
+    hist1d.at(hist1d_pixel_chargeRelativeSigma)
+        .reset(new Gaudi::Accumulators::StaticHistogram<1, Gaudi::Accumulators::atomicity::full, float>{
+            this, "Layer" + std::to_string(layer) + "/pixel_charge_relativeStdDev",
+            "Relative standard deviation of the charge collected per pixel due to carrier fluctuaions "
+            "- Layer " +
+                std::to_string(layer) + ";#sigma / charge;Entries",
+            axis_pixelChargeRelativeSigma});
+
     hist1d.at(hist1d_digiHit_u)
         .reset(new Gaudi::Accumulators::StaticHistogram<1, Gaudi::Accumulators::atomicity::full, float>{
             this, "Layer" + std::to_string(layer) + "/digiHit_pos/u_sensor_local",
@@ -1296,6 +1332,13 @@ void VTXdigi_Modular::InitHistograms() {
             "SimHit y vs z position (global) - Layer " + std::to_string(layer) +
                 ";Y position [mm];Z position [mm];Entries",
             axis_xy, axis_z});
+    hist2d.at(hist2d_pixel_chargeSigma_vs_charge)
+        .reset(new Gaudi::Accumulators::StaticHistogram<2, Gaudi::Accumulators::atomicity::full, float>{
+            this, "Layer" + std::to_string(layer) + "/pixel_charge_stdDev_vs_charge_2D",
+            "Standard deviation due to carrier fluctuations vs. charge collected per pixel  - "
+            "Layer " +
+                std::to_string(layer) + ";Charge [e-];#sigma [e-];Entries",
+            axis_pixelCharge, axis_pixelChargeSigma});
 
     m_hist2d.emplace(layer, std::move(hist2d));
 
@@ -1595,6 +1638,19 @@ void VTXdigi_Modular::FillHistograms_perPixel(const dd4hep::DDSegmentation::Volu
   const std::array<int, 2> i_uv = pix.index;
 
   ++(*m_hist2d.at(layer).at(hist2d_hitMap_pixelHits))[{i_uv[0], i_uv[1]}];
+}
+
+void VTXdigi_Modular::FillHistograms_fromChargeCollector_perPixel(const dd4hep::DDSegmentation::VolumeID& volumeID,
+                                                                  const VTXdigi_tools::Pixel& pix) const {
+  /* executed once for each pixel that collected charge, before sharing fluctuations, charge smearing and threshold */
+
+  const int layer = GetLayer(volumeID);
+  const float sigma = std::sqrt(pix.chargeVariance);
+
+  ++(*m_hist1d.at(layer).at(hist1d_pixel_chargeVariance))[pix.chargeVariance];
+  ++(*m_hist1d.at(layer).at(hist1d_pixel_chargeSigma))[sigma];
+  ++(*m_hist1d.at(layer).at(hist1d_pixel_chargeRelativeSigma))[sigma / pix.charge]; // charge > 0, see FillCharge()
+  ++(*m_hist2d.at(layer).at(hist2d_pixel_chargeSigma_vs_charge))[{pix.charge, sigma}];
 }
 
 void VTXdigi_Modular::FillHistograms_perDigiHit(const VTXdigi_tools::Cluster& cluster,

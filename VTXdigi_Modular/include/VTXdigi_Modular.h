@@ -125,6 +125,10 @@ private:
 
   void FillHistograms_perSimHit(const VTXdigi_tools::SimHitWrapper& hit) const;
   void FillHistograms_perPixel(const dd4hep::DDSegmentation::VolumeID& volumeID, const VTXdigi_tools::Pixel& pix) const;
+  /** @brief Fill histograms for a pixel as filled by the charge collector (collected charge & its variance), ie. before
+   * charge-sharing fluctuations, charge smearing and threshold are applied */
+  void FillHistograms_fromChargeCollector_perPixel(const dd4hep::DDSegmentation::VolumeID& volumeID,
+                                                   const VTXdigi_tools::Pixel& pix) const;
   // void FillHistograms_perDigiHit(const std::unordered_set<const VTXdigi_tools::SimHitWrapper*>& simHits, const
   // edm4hep::TrackerHitPlane& digiHit, const TGeoHMatrix& trafoMatrix, const int clusterSize, const int clusterSize_u,
   // const int clusterSize_v) const;
@@ -176,6 +180,12 @@ private:
       this, "ChargeSmearing", 0.0f,
       "Gaussian smearing to be applied to a pixels collected charge (in e-). Applied after charge collection but "
       "before thresholding. If 0, no noise is applied. Defaults to 0."};
+  Gaudi::Property<bool> m_sharingFluctuations{
+      this, "SharingFluctuations", true,
+      "Each pixel's expected collected charge is replaced by a random draw with the mean and variance accumulated "
+      "from all contributing interactions. Applied after charge collection, before charge smearing and threshold. "
+      "Per-pixel marginals are exact, correlations between pixels are neglected. If false, charge is shared "
+      "algebraically (no fluctuations). Defaults to true."};
   Gaudi::Property<float> m_smearing_threshold{
       this, "ThresholdDispersion", 0.0f,
       "Gaussian smearing to be applied to the threshold. (in e-). Drawn per event per sensor per pixel. If 0, no "
@@ -337,6 +347,9 @@ private:
     hist1d_digiHit_timeStamp,
     hist1d_simHitsPerDigiHit,
     hist1d_highestEnergyParticleOnSensor_energy,
+    hist1d_pixel_chargeVariance,
+    hist1d_pixel_chargeSigma,
+    hist1d_pixel_chargeRelativeSigma,
     hist1dArrayLen
   };
   mutable std::unordered_map<
@@ -381,6 +394,7 @@ private:
     hist2d_simHit_xy,
     hist2d_simHit_xz,
     hist2d_simHit_yz,
+    hist2d_pixel_chargeSigma_vs_charge,
     hist2dArrayLen
   };
   mutable std::unordered_map<

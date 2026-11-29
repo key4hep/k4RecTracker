@@ -42,6 +42,7 @@ The exact modelling method is user-definable. For now the only realistic method 
 **Charge collection**
 
 - `ChargeCollectionMethod` - Select the charge collection implementation: `ChargeCollectionMap` (default, requires `ChargeCollectionMap` file), `SinglePixel` or `Debug`. See [Charge Collector Implementations](#charge-collector-implementations).
+- `SharingFluctuations` - Apply charge-sharing fluctuations (see [Charge-sharing fluctuations](#charge-sharing-fluctuations)). Each pixel's expected charge is replaced by a random draw with the mean and variance accumulated from all contributing interactions. Applied after charge collection, before charge smearing and threshold. Set to `False` to use expectation directly. Defaults to `True`.
 - `ChargeSmearing` - Sets the sigma of the Gaussian smearing that is applied to each pixel's collected charge to model electronic noise. In terms of e-. Pixels that do not collect any charge in an event are not smeared (computing cost would be immense). Defaults to 0 (no smearing).
 - `Threshold` - Sets the pixel threshold in terms of number of deposited charges (eh-pairs). Any pixel with charge collected below the threshold (after charge and threshold smearing) are dropped. Defaults to 0.
 - `ThresholdDispersion` - Sets the sigma of the Gaussian smearing that is applied to each pixel's threshold, sampled per pixel per event. In terms of e-. Defaults to 0 (no dispersion).
@@ -142,6 +143,7 @@ application_mgr = ApplicationMgr(
 ### RNG Reproducibility and multithreading
 
 - All random numbers (deposition sampling, charge smearing, threshold dispersion, time smearing) come from a `TRandom3` that is seeded per event from the `UniqueIDGenSvc` (`"uidSvc"`). This hashes event-specifics to have a reproducible seed for each event, independent of the event order or thread scheduling.
+  - The charge-sharing fluctuation sampling uses `std::binomial_distribution` with the same `TRandom3`. Using `TRandom3::Binomial()` loops over all trials, far too slow for the O(1000) trials needed per pixel.
 - Debug histograms are filled atomically, but `DebugHistograms = True` is still not recommended for multithreaded running.
 
 ## Simulation setup in ddsim
@@ -210,6 +212,7 @@ SimHits are processed sensor by sensor. For each sensor in the relevant layers, 
 - **Charge collection:** the ChargeCollector is called with the truth-hit information, this produces a pixel hit map for this sensor. The exact process depends on which collector was chosen.
   - The collector might skip hits it can't handle
   - Some charge might be lost (eg. if it falls outside the sensor)
+- **Charge-sharing fluctuations** (if `SharingFluctuations`): each pixel's charge is replaced by a random draw with the accumulated mean and variance (see [Charge-sharing fluctuations](#charge-sharing-fluctuations)). Pixels that end up with zero charge are dropped.
 - **Charge smearing:** The charge on each pixel is smeared to model electronic noise in the pixel frontends. Only pixels that received any charge from simHits are smeared.
 - **Threshold:** For each pixel, the threshold `Threshold` is smeared by sampling from a Gaussian with sigma `ThresholdDispersion`. If the pixel's charge is below the smeared threshold, it is dropped.
 
@@ -240,6 +243,7 @@ There are two options:
 Debug histograms are filled at a number of points in the algorithm, depending on what is needed:
 
 - pre simHit: simHit energy, momentum, position, angle, path length in sensor
+- per pixel, as filled by the charge collector (before charge-sharing fluctuations, noise and threshold): variance, standard deviation and relative standard deviation of the collected charge, and standard deviation vs. charge
 - per pixel: hit maps
 - per digiHit (eg. cluster): charge, cluster size, residuals to every contributing simHit, split by particle level and cluster length
 - per sensor: residuals to the highest-energy primary on the sensor (for comparisons with single-particle Allpix Squared simulations)
@@ -263,7 +267,7 @@ Shares charge among a hits surrounding pixels according to charge collection map
 The algorithm has been tested thoroughly to reproduce Allpix Squared's results. The same detector geometry and transport map were used with the OCTOPUS Project's models. Preliminary results are shown in the talks below. A reference paper will be published in the future (the preprint will likely become available 2027).
 
 - The digitiser tends to overestimate the cluster size for low-energy particles (eg. 100 keV muons)
-- Unlike Allpix Squared, the charge collection map is applied analytically. A voxel's deposited charge is multiplied by each pixel's collection probability (instead of sampling from the charge collection map for each deposited charge).
+- Unlike Allpix Squared, the charge collection map is applied analytically. A voxel's deposited charge is multiplied by each pixel's collection probability (instead of sampling from the charge collection map for each deposited charge). The resulting fluctuations are added back per pixel, see [Charge-sharing fluctuations](#charge-sharing-fluctuations).
 
 CCMaps from the OCTOPUS Project modelling MAPS in TPSCo 65nm CIS will be made publicly available in the future (hopefully early 2027). A tool to generate dummy CCMaps can be found in the `test/tools` folder.
 
@@ -310,6 +314,7 @@ Takes the pixel that the simHit position lies in as the central pixel. Deposited
 - 10% charge each to the two pixels above the central pixel (indices `[i_u,i_v+1]` and `[i_u,i_v+2]`)
 This is intended to be used to test the correct `u`/`v` orientation of the pixel
 
+
 ### Charge deposition simulation
 If the ChargeCollector requires positions of individual deposited charges (like `ChargeCollectionMap`), the digitizer simulates the deposition of charge along the path of a simHit through the sensor.
 
@@ -334,6 +339,22 @@ Then, the charge deposition and collection are modelled as follows:
 **Notes**
 
 - The deposition charge distribution that is sampled from is shipped with k4RecTracker (`VTXdigi_Modular/data/chargeDepositionDistribution.root`, installed to `<prefix>/share/k4RecTracker/VTXdigi_Modular/`). It pairs with the `MeanDepositionsPerUm` default of 1.36 to mirror Allpix Squared with the PAI model enabled. PAI only refers to the Allpix Squared reference simulation, it is not needed (or used) in the Key4hep simulation.
+
+### Charge-sharing fluctuations
+In reality, each discrete charge is collected by a single pixel (or lost). Modelling this by sampling from the N x N collection matrix for each charge (or sampling N^2 times via sequential binomials) is VERY slow. Instead, the expected number of charges `mu_ik` in pixel `i` collected from deposition `k` is computed by treating the probabilities in the matrix `f_ik` as the fraction of the deposited charge `q_k` that is collected in pixel `i`: `mu_ik = q_k f_ik`. This drops the fluctuations of the per-pixel charge with variance `q_k f_ik (1 - f_ik)`, which is important for pixels near the threshold, cluster CoG estimation (and dE/dx infomation if ever used).
+
+Interactions are independent, so the variance of a pixel's total charge is the sum of the per-interaction variances. The variance contains
+
+- the multinomial sharing term Q_k f_ik (1 - f_ik)
+- the charge-carrier generation fluctuations f_ik^2 F Q_k (Fano factor F=0.115)
+
+During collection, pixel `i` sums up expectation and variance as
+
+  `mu_i += q_k f_ik; V_i+= q_k f_ik (1 - f_ik (1 - F))` (F = 0.115, Fano factor of Si, hard-coded as kFanoFactor)
+
+After all simHits of a sensor are collected (before noise and threshold), each pixel's charge is replaced by a draw from a binomial with matching moments: p = 1 - V_i/mu_i, n = mu_i/p. n is rounded stochastically (preserving the mean). Tis adds a variance of at most p^2/4 < 0.25 e^2. For p < 1e-6 a Poisson(mu_i) is drawn, for V_i = 0 the charge is left unchanged. Implemented in `VTXdigi_tools::ChargeSharingVariance()` and `VTXdigi_tools::SampleMatchedBinomial()`.
+
+**Limiation:** correlations between pixels (Cov_ij = -sum_k Q_k f_ik f_jk) are neglected. This produces a ~2 % spurious fluctuation of the total cluster charge (small compared with Landau fluctuations) and an up to sqrt(2) too small fluctuation of sharing ratios.
 
 ## Maintainers notes
 
