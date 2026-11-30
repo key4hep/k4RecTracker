@@ -1,3 +1,8 @@
+# v00.09.01
+
+* 2026-11-30 Juan Miguel Carceller ([PR#131](https://github.com/key4hep/k4rectracker/pull/131))
+  - Add missing `#include <fstream>` in `DCHdigi_v01.h`, needed for `std::ifstream`. It was previously included transitively through ROOT, which no longer happens with ROOT 6.42.0.
+
 # v00.09.00
 
 * 2026-11-24 Ulrich Einhaus ([PR#124](https://github.com/key4hep/k4RecTracker/pull/124))
