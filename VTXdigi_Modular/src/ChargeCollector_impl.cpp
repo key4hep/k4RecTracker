@@ -635,6 +635,27 @@ ChargeCollector_CCMap::ChargeCollector_CCMap(const VTXdigi_Modular& digitizer)
 
   // move ownership from TFile to this class
   hist_chargeDep->SetDirectory(nullptr);
+
+  // remove deposition charges above the electron production threshold (Geant4 simulates them as secondaries)
+  const double rangeCut_mm = digitizer.SimulationRangeCut();
+  const double thresholdEnergy_keV = ElectronProductionThreshold_keV(rangeCut_mm);
+  const double thresholdCharge = thresholdEnergy_keV * kChargePerkeV; // in eh-pairs
+  const int lastBin = hist_chargeDep->GetNbinsX();                    // GetRandom() only samples bins 1 to lastBin
+  const double allEntries = hist_chargeDep->Integral(1, lastBin);
+  double removedEntries = 0.;
+  // the bin containing the threshold is kept
+  for (int i = hist_chargeDep->FindFixBin(thresholdCharge) + 1; i <= lastBin; ++i) {
+    removedEntries += hist_chargeDep->GetBinContent(i);
+    hist_chargeDep->SetBinContent(i, 0.);
+  }
+  if (removedEntries >= allEntries)
+    throw GaudiException("No deposition charges below " + std::to_string(thresholdCharge) + " eh-pairs left in " +
+                             chargeDepFileName + ", cannot continue.",
+                         "VTXdigi_Modular::ChargeCollector_CCMap::ChargeCollector_CCMap()", StatusCode::FAILURE);
+  m_digitizer.info() << " - Removed deposition charges above " << thresholdCharge << " eh-pairs ("
+                     << thresholdEnergy_keV << " keV, production threshold for SimulationRangeCut " << rangeCut_mm
+                     << " mm): " << 100. * removedEntries / allEntries << " % of the depositions." << endmsg;
+
   hist_chargeDep->ComputeIntegral(); // so that we don't compute the integral later down the line (which would be slow &
                                      // I am not sure about thread safety)
   m_chargeSamplingHist.reset(hist_chargeDep);

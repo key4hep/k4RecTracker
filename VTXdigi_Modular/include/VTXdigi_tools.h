@@ -245,6 +245,9 @@ inline float ChargeSharingVariance(const float q, const float f) { return q * f 
  * @note Per-pixel mean and variance are exact, correlations between pixels are neglected. */
 float SampleMatchedBinomial(const float mean, const float variance, TRandom3& randomGen);
 
+/** @brief Geant4 electron production threshold in silicon (in keV) for a range cut (in mm), from a fit. See README. */
+double ElectronProductionThreshold_keV(const double rangeCut_mm);
+
 /* -- helpers -- */
 
 std::string VectorToString(const dd4hep::rec::Vector3D& vec);

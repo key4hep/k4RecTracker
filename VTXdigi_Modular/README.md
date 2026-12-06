@@ -53,6 +53,7 @@ The exact modelling method is user-definable. For now the only realistic method 
 (used by charge collectors that model the particle path through the sensor, currently `ChargeCollectionMap`)
 
 - `MeanDepositionsPerUm` - Mean number of discrete charge depositions per um of path length in the sensor. Defaults to 1.36, optimised to match the Allpix Squared simulation (with PAI enabled in Allpix Squared) using the ddsim settings below.
+- `SimulationRangeCut` - Geant4 range cut of the simulation in mm (ddsim: `--physics.rangecut`). Must match the simulation, it limits the sampled deposition charges (see [Charge deposition simulation](#charge-deposition-simulation)). If not set, 0.7 (the ddsim default) is used, with a warning.
 
 **Charge collection map** (only used with `ChargeCollectionMethod = "ChargeCollectionMap"`)
 - `ChargeCollectionMap` - Charge collection map file (format of Allpix Squared's [[PropagationMapWriter]](https://gitlab.cern.ch/allpix-squared/allpix-squared/-/tree/master/src/modules/PropagationMapWriter)). Required for the `ChargeCollectionMap` charge collector.
@@ -169,7 +170,7 @@ SIM.ui.commandsTerminate = []
 ```
 - **Tracker filter** - Use `edep0` to collect all energy depositions. The default `edep1kev` is not sufficient.
 - **Physics list** - Use `FTFP_BERT_EMZ` for precise low-energy electromagnetic physics. The default `FTFP_BERT` is not sufficient.
-- **Range cut** - Needs to be smaller than the pixel pitch to get realistic charge deposition. Allpix uses ~pitch/5. Do not set too small to avoid excessive simulation time and infrared divergence.
+- **Range cut** - Needs to be smaller than the pixel pitch to get realistic charge deposition. Allpix uses ~pitch/5. Do not set too small to avoid excessive simulation time and infrared divergence. Set the digitiser's `SimulationRangeCut` to the same value.
 - **Collect single deposits** - Both `True` and `False` are supported. `True` saves more detailed information on where charges are deposited, but is slower and produces larger files.
 - No need for additional Geant4 commands
 
@@ -333,7 +334,7 @@ Then, the charge deposition and collection are modelled as follows:
 - The number of discrete depositions is drawn from a sub-Poissonian distribution (tuned to resemble Allpix Squared with PAI enabled). There is always at least one deposition.
 - For each deposition
   - a random position along the path is drawn
-  - a random energy deposition is drawn from a distribution (sampled from a histogram in a .root file, extracted from Allpix Squared)
+  - a random energy deposition is drawn from a distribution (sampled from a histogram in a .root file, extracted from Allpix Squared). Deposition charges above the electron production threshold of the simulation (from `SimulationRangeCut`) are removed from it at initialisation, since Geant4 simulates these energy transfers as secondaries. The histogram bin containing the threshold is kept. The threshold is approximated by a fit to Geant4 (`VTXdigi_tools::ElectronProductionThreshold_keV()`): a broken power law fitted to Geant4 11.4 (FTFP_BERT_EMZ, G4_Si) for range cuts of 1 um - 1 mm, with a maximum deviation of 8 %. It is floored at the Geant4 lower limit of 0.99 keV and extrapolated above 1 mm.
 - The sum of all energy depositions is normalised to the simHit's total deposited energy
 
 **Notes**

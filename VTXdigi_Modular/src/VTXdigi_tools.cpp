@@ -354,6 +354,23 @@ float SampleMatchedBinomial(const float mean, const float variance, TRandom3& ra
   return static_cast<float>(binomial(bitGen));
 }
 
+double ElectronProductionThreshold_keV(const double rangeCut_mm) {
+  if (!(rangeCut_mm >= 0.)) // also catches NaN
+    throw GaudiException("Negative or NaN range cut (" + std::to_string(rangeCut_mm) + " mm)",
+                         "VTXdigi_tools::ElectronProductionThreshold_keV()", StatusCode::FAILURE);
+
+  // threshold = thresholdAtBreak * (rangeCut / break)^slope, with one slope below and one above the break
+  constexpr double kBreak_um = 7.69;
+  constexpr double kThresholdAtBreak_keV = 26.05;
+  constexpr double kSlopeBelowBreak = 1.676;
+  constexpr double kSlopeAboveBreak = 0.611;
+  constexpr double kLowerLimit_keV = 0.99; // Geant4 default lower limit of the production thresholds
+
+  const double rangeCut_um = rangeCut_mm * mm_to_um;
+  const double slope = rangeCut_um < kBreak_um ? kSlopeBelowBreak : kSlopeAboveBreak;
+  return std::max(kLowerLimit_keV, kThresholdAtBreak_keV * std::pow(rangeCut_um / kBreak_um, slope));
+}
+
 /* -- Clusterization -- */
 
 PixelCoords Cluster::ComputeCoG(const bool clusterizeEndPixelsOnly) const {

@@ -79,6 +79,12 @@ struct VTXdigi_Modular final
 
   inline float MeanDepositionsPerUm() const { return m_path_meanDepositionsPerUm.value(); }
 
+  /** @brief Geant4 range cut of the simulation (in mm). If the property is not set (kUndefinedRangeCut), warns and
+   * returns kDefaultRangeCut_mm (the ddsim default).
+   * @note Uses a placeholder default (-1), because k4run sets every property explicitly (also to its default), so
+   * IOptionsSvc::isSet() cannot tell whether the user set it. This func warns on every call! */
+  double SimulationRangeCut() const;
+
   inline std::string CCMap_FileName() const { return m_CCMap_FileName; }
 
   inline bool CCMap_IgnorePitch() const { return m_CCMap_ignorePitch.value(); }
@@ -210,6 +216,12 @@ private:
       "Mean number of deposition clusters per um of path length in the sensor. Only used if the ChargeCollectionMethod "
       "uses the path computation. Defaults to 1.36, optimised to match the Allpix Squared simulation (PAI enabled) "
       "with precise ddsim settings."};
+  static constexpr double kUndefinedRangeCut = -1.;  // placeholder: SimulationRangeCut not set
+  static constexpr double kDefaultRangeCut_mm = 0.7; // ddsim default, used if SimulationRangeCut is not set
+  Gaudi::Property<double> m_path_simulationRangeCut{
+      this, "SimulationRangeCut", kUndefinedRangeCut,
+      "Geant4 range cut of the simulation (in mm, ddsim: --physics.rangecut). If not set, 0.7 (ddsim default) is used, "
+      "with a warning."};
 
   /* Charge Collection Map (CCMap) */
   Gaudi::Property<std::string> m_CCMap_FileName{this, "ChargeCollectionMap", "",

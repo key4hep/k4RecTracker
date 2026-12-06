@@ -1894,6 +1894,16 @@ void VTXdigi_Modular::PrintCountersSummary() const {
 
 /* ---- Public helpers ---- */
 
+/** @note Uses a placeholder default (-1), because k4run sets every property explicitly (also to its default), so
+ * IOptionsSvc::isSet() cannot tell whether the user set it. This func warns on every call! */
+double VTXdigi_Modular::SimulationRangeCut() const {
+  if (m_path_simulationRangeCut.value() != kUndefinedRangeCut)
+    return m_path_simulationRangeCut.value();
+  warning() << "SimulationRangeCut not set, using the ddsim default " << kDefaultRangeCut_mm
+            << " mm. Set it to the range cut of the simulation (ddsim: --physics.rangecut)." << endmsg;
+  return kDefaultRangeCut_mm;
+}
+
 dd4hep::DDSegmentation::CellID VTXdigi_Modular::GetCellID(const dd4hep::rec::Vector3D& pos_global) const {
   const dd4hep::Position pos = 0.1 * dd4hep::Position(pos_global.x(), pos_global.y(),
                                                       pos_global.z()); // convert our natively used mm -> dd4hep's cm
