@@ -106,6 +106,8 @@ public:
 
   edm4hep::MutableTrack& GetTrack_edm4hep() { return m_edm4hepTrack; }
   edm4hep::MutableTrack& GetTrackWithFit_edm4hep() { return m_trackWithFit; }
+  // For each hit of GetTrack_edm4hep(), whether it was used in the last successful fit
+  const std::vector<bool>& GetHitsUsedInFit() const { return m_hitsUsedInFit; }
 
   int GetCharge() { return m_chargeHypothesis; }
 
@@ -169,6 +171,7 @@ private:
 
   edm4hep::MutableTrack m_edm4hepTrack;
   edm4hep::MutableTrack m_trackWithFit;
+  std::vector<bool> m_hitsUsedInFit;
 
   TVector3 m_vpReferencePoint{0., 0., 0.};
   TVector3 m_firstHitReferencePoint{0., 0., 0.};
