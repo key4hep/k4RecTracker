@@ -4,9 +4,12 @@
 #include "VTXdigi_tools.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
+#include <fstream>
 #include <limits>
 #include <memory>
+#include <sstream>
 #include <utility>
 
 namespace VTXdigi_tools {
@@ -619,26 +622,125 @@ ChargeCollector_CCMap::ChargeCollector_CCMap(const VTXdigi_Modular& digitizer)
   m_meanDepositionsPerUm = digitizer.MeanDepositionsPerUm();
 
   // shipped with k4RecTracker, VTXDIGI_MODULAR_DATADIR is set at compile time in CMakeLists.txt
-  const std::string chargeDepFileName = VTXDIGI_MODULAR_DATADIR "/chargeDepositionDistribution.root";
+  const std::string chargeDepFileName = VTXDIGI_MODULAR_DATADIR "/chargeDepositionDistribution.csv";
   m_digitizer.info() << " - Loading deposition charge histogram from " << chargeDepFileName << endmsg;
 
-  std::unique_ptr<TFile> file(TFile::Open(chargeDepFileName.c_str(), "READ"));
-  if (!file || file->IsZombie())
+  /* parse the csv file: header lines "# key: value", then one line per bin "lower edge,upper edge,depositions" with the
+   * edges in eh-pairs. The bins are contiguous, a bin holds the charges lower <= q < upper. */
+  std::ifstream chargeDepFile(chargeDepFileName);
+  if (!chargeDepFile.is_open())
     throw GaudiException("Could not open deposition charge histogram file " + chargeDepFileName + ", cannot continue.",
                          "VTXdigi_Modular::ChargeCollector_CCMap::ChargeCollector_CCMap()", StatusCode::FAILURE);
 
-  TH1D* hist_chargeDep = file->Get<TH1D>("deposition_charge");
-  if (!hist_chargeDep)
-    throw GaudiException("Could not find histogram \"deposition_charge\" in file " + chargeDepFileName +
+  // the whole entry has to be a finite number, anything else is an error in the file
+  const auto parseNumber = [&chargeDepFileName](const std::string& entry, const std::string& where) {
+    double value = 0.;
+    const char* const entryEnd = entry.data() + entry.size();
+    const auto [parseEnd, errorCode] = std::from_chars(entry.data(), entryEnd, value);
+    if (errorCode != std::errc() || parseEnd != entryEnd || !std::isfinite(value))
+      throw GaudiException("Could not read \"" + entry + "\" (" + where + ") in deposition charge histogram file " +
+                               chargeDepFileName + " as a finite number, cannot continue.",
+                           "VTXdigi_Modular::ChargeCollector_CCMap::ChargeCollector_CCMap()", StatusCode::FAILURE);
+    return value;
+  };
+
+  std::unordered_map<std::string, std::string> header; // "# key: value" lines
+  std::vector<double> binEdges;                        // in eh-pairs, one more than bins
+  std::vector<double> binContents;                     // number of depositions per bin
+  double totalDepositions = 0.;
+  std::string line;
+  int lineCount = 0;
+  while (std::getline(chargeDepFile, line)) {
+    ++lineCount;
+    line.erase(line.find_last_not_of(" \t\r") + 1); // trailing whitespace and CR (npos + 1 = 0 clears blank lines)
+    if (line.empty())
+      continue;
+
+    if (line[0] == '#') {
+      std::istringstream headerStream(line.substr(1));
+      std::string key, value;
+      if (headerStream >> key && key.back() == ':' && std::getline(headerStream >> std::ws, value))
+        header[key.substr(0, key.size() - 1)] = value;
+      continue;
+    }
+
+    std::istringstream lineStream(line);
+    std::string entry;
+    std::vector<std::string> lineEntries;
+    while (std::getline(lineStream, entry, ','))
+      lineEntries.push_back(entry);
+    const std::string where = "line " + std::to_string(lineCount);
+    if (lineEntries.size() != 3)
+      throw GaudiException("Found " + std::to_string(lineEntries.size()) + " comma-separated entries in " + where +
+                               " of deposition charge histogram file " + chargeDepFileName +
+                               ", expected 3 (lower edge, upper edge, depositions). Cannot continue.",
+                           "VTXdigi_Modular::ChargeCollector_CCMap::ChargeCollector_CCMap()", StatusCode::FAILURE);
+
+    const double lowerEdge = parseNumber(lineEntries[0], where);
+    const double upperEdge = parseNumber(lineEntries[1], where);
+    const double depositions = parseNumber(lineEntries[2], where);
+    if (binEdges.empty())
+      binEdges.push_back(lowerEdge);
+    if (lowerEdge != binEdges.back() || upperEdge <= lowerEdge || depositions < 0.)
+      throw GaudiException("Invalid bin in " + where + " of deposition charge histogram file " + chargeDepFileName +
+                               ": the bins have to be contiguous (lower edge = upper edge of the previous bin), with "
+                               "upper edge > lower edge and depositions >= 0. Cannot continue.",
+                           "VTXdigi_Modular::ChargeCollector_CCMap::ChargeCollector_CCMap()", StatusCode::FAILURE);
+    binEdges.push_back(upperEdge);
+    binContents.push_back(depositions);
+    totalDepositions += depositions;
+  }
+
+  if (binContents.empty())
+    throw GaudiException("No bins found in deposition charge histogram file " + chargeDepFileName +
                              ", cannot continue.",
                          "VTXdigi_Modular::ChargeCollector_CCMap::ChargeCollector_CCMap()", StatusCode::FAILURE);
 
-  // move ownership from TFile to this class
-  hist_chargeDep->SetDirectory(nullptr);
+  // the header gives the number of bins and depositions, to catch truncated or edited files
+  for (const std::string key : {"bins", "entries"}) {
+    if (!header.contains(key))
+      throw GaudiException("Header line \"# " + key + ": <value>\" missing in deposition charge histogram file " +
+                               chargeDepFileName + ", cannot continue.",
+                           "VTXdigi_Modular::ChargeCollector_CCMap::ChargeCollector_CCMap()", StatusCode::FAILURE);
+  }
+  if (parseNumber(header.at("bins"), "header bins") != static_cast<double>(binContents.size()) ||
+      parseNumber(header.at("entries"), "header entries") != totalDepositions)
+    throw GaudiException("Deposition charge histogram file " + chargeDepFileName + " has " +
+                             std::to_string(binContents.size()) + " bins with " + std::to_string(totalDepositions) +
+                             " depositions, but its header gives bins: " + header.at("bins") +
+                             ", entries: " + header.at("entries") + ". Cannot continue.",
+                         "VTXdigi_Modular::ChargeCollector_CCMap::ChargeCollector_CCMap()", StatusCode::FAILURE);
+  m_digitizer.info() << " - Read " << binContents.size() << " bins with " << totalDepositions << " depositions."
+                     << endmsg;
+
+  auto hist_chargeDep = std::make_unique<TH1D>("deposition_charge", "deposition charge;charge [eh-pairs];depositions",
+                                               static_cast<int>(binContents.size()), binEdges.data());
+  hist_chargeDep->SetDirectory(nullptr); // owned by this class, not by the current ROOT directory
+  for (std::size_t i = 0; i < binContents.size(); ++i)
+    hist_chargeDep->SetBinContent(static_cast<int>(i) + 1, binContents[i]); // bin 0 is the underflow
 
   // remove deposition charges above the electron production threshold (Geant4 simulates them as secondaries)
   const double rangeCut_mm = digitizer.SimulationRangeCut();
   const double thresholdEnergy_keV = ElectronProductionThreshold_keV(rangeCut_mm);
+
+  // the file only holds deposition charges below the production threshold of the range cut it was simulated with
+  const auto fileRangeCut = header.find("range_cut_mm");
+  if (fileRangeCut == header.end()) {
+    m_digitizer.warning()
+        << "No range cut (header line \"# range_cut_mm: <value>\") in deposition charge histogram file "
+        << chargeDepFileName << ", cannot check that it covers SimulationRangeCut = " << rangeCut_mm << " mm."
+        << endmsg;
+  } else {
+    const double fileRangeCut_mm = parseNumber(fileRangeCut->second, "header range_cut_mm");
+    if (fileRangeCut_mm < rangeCut_mm)
+      m_digitizer.warning() << "Deposition charge histogram file " << chargeDepFileName
+                            << " was simulated with a range cut of " << fileRangeCut_mm
+                            << " mm, smaller than SimulationRangeCut = " << rangeCut_mm
+                            << " mm. It lacks deposition charges between the production thresholds of the two ("
+                            << ElectronProductionThreshold_keV(fileRangeCut_mm) << " and " << thresholdEnergy_keV
+                            << " keV)." << endmsg;
+  }
+
   const double thresholdCharge = thresholdEnergy_keV * kChargePerkeV; // in eh-pairs
   const int lastBin = hist_chargeDep->GetNbinsX();                    // GetRandom() only samples bins 1 to lastBin
   const double allEntries = hist_chargeDep->Integral(1, lastBin);
@@ -658,7 +760,7 @@ ChargeCollector_CCMap::ChargeCollector_CCMap(const VTXdigi_Modular& digitizer)
 
   hist_chargeDep->ComputeIntegral(); // so that we don't compute the integral later down the line (which would be slow &
                                      // I am not sure about thread safety)
-  m_chargeSamplingHist.reset(hist_chargeDep);
+  m_chargeSamplingHist = std::move(hist_chargeDep);
 
   m_digitizer.info() << " - ChargeCollector_CCMap constructed successfully." << endmsg;
 }

@@ -1,7 +1,6 @@
 // VTXdigi_Modular/src/ChargeCollector_impl.h
 #pragma once
 
-#include "TFile.h"
 #include "TH1D.h"
 
 #include "../include/VTXdigi_Modular.h"
