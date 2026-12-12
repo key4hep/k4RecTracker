@@ -11,11 +11,20 @@ from k4FWCore.parseArgs import parser
 
 
 ################## Parser
-parser.add_argument("--inputFile", default="ddsim_output_edm4hep.root", help="InputFile")
-parser.add_argument("--outputFile", default="output_digi.root", help="OutputFile")
+parser.add_argument("--inputFile", help="InputFile")
+parser.add_argument("--outputFile", help="OutputFile")
 parser.add_argument("--modelPath", default="", help="model path for the track finder")
 parser.add_argument("--tbeta", default=0.6, help="tbeta clustering parameter")
 parser.add_argument("--td", default=0.3, help="td clustering parameter")
+parser.add_argument(
+    "--inferenceThreads", default=1, type=int, help="ONNX Runtime intra-operation threads"
+)
+parser.add_argument(
+    "--sessionRecreateEvents",
+    default=0,
+    type=int,
+    help="Recreate the ONNX session every N events (0 disables)",
+)
 args = parser.parse_args()
 
 # ################## InputOutput
@@ -31,7 +40,7 @@ geoservice.detectors = [os.path.join(path_to_detector, _det) for _det in detecto
 geoservice.OutputLevel = INFO
 
 from Configurables import DDPlanarDigi
-from Configurables import DCHdigi_v01
+from Configurables import DCHdigi_v02
 
 ############### Vertex Digitizer
 
@@ -124,37 +133,39 @@ siwrd_digitizer.ForceHitsOntoSurface = True
 
 ############### DCH Digitizer
 
-dch_digitizer = DCHdigi_v01(
-    "DCHdigi",
-    DCH_simhits=["DCHCollection"],
+dch_digitizer = DCHdigi_v02(
+    "DCHdigi2",
+    InputSimHitCollection=["DCHCollection"],
+    OutputDigihitCollection=["DCH_DigiCollection"],
+    OutputLinkCollection=["DCH_DigiSimAssociationCollection"],
     DCH_name="DCH_v2",
-    fileDataAlg="DataAlgFORGEANT.root",
-    calculate_dndx=False,  # cluster counting disabled (to be validated, see FCC-config#239)
-    create_debug_histograms=False,
-    zResolution_mm=30.0,  # in mm - Note: At this point, the z resolution comes without the stereo measurement
+    zResolution_mm=30.0,  # in mm
     xyResolution_mm=0.1,  # in mm
+    Deadtime_ns=400.0,  # in ns
+    GasType=0,  # 0: He(90%)-Isobutane(10%), 1: pure He, 2: Ar(50%)-Ethane(50%), 3: pure Ar
+    ReadoutWindowStartTime_ns=1.0,  # in ns (taking into account time of flight, drift, and signal travel)
+    ReadoutWindowDuration_ns=450.0,  # in ns
+    DriftVelocity_um_per_ns=-1.0,  # in um/ns, if negative, automatically chosen based on GasType
+    SignalVelocity_mm_per_ns=200.0,  # in mm/ns (Default: 2/3 of the speed of light)
+    OutputLevel=INFO,
 )
 
 ############### Track Finder
-from Configurables import GGTF_tracking
+from Configurables import GGTFTrackFinder
 
-GGTF = GGTF_tracking(
-    "GGTF_tracking",
+GGTF = GGTFTrackFinder(
+    "GGTFTrackFinder",
     InputPlanarHitCollections=["VTXBDigis", "VTXDDigis", "SiWrBDigis", "SiWrDDigis"],
     InputWireHitCollections=["DCH_DigiCollection"],
-    OutputTracksGGTF=["CDCHTracks"],
+    OutputTracksGGTF=["GGTFTracks"],
     ModelPath=args.modelPath,
+    EmbeddingCoordinates=3,
     Tbeta=args.tbeta,
     Td=args.td,
     OutputLevel=INFO,
 )
 
 ############### Application Manager
-import subprocess
-
-ifilename = "https://fccsw.web.cern.ch/fccsw/filesForSimDigiReco/IDEA/DataAlgFORGEANT.root"
-subprocess.run(["wget", "--no-clobber", ifilename])
-
 mgr = ApplicationMgr(
     TopAlg=[dch_digitizer, vtxb_digitizer, vtxd_digitizer, siwrb_digitizer, siwrd_digitizer, GGTF],
     EvtSel="NONE",
