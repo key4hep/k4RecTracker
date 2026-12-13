@@ -621,8 +621,7 @@ ChargeCollector_CCMap::ChargeCollector_CCMap(const VTXdigi_Modular& digitizer)
   /* Load charge deposition sampling parameters */
   m_meanDepositionsPerUm = digitizer.MeanDepositionsPerUm();
 
-  // shipped with k4RecTracker, VTXDIGI_MODULAR_DATADIR is set at compile time in CMakeLists.txt
-  const std::string chargeDepFileName = VTXDIGI_MODULAR_DATADIR "/chargeDepositionDistribution.csv";
+  const std::string chargeDepFileName = digitizer.ChargeDistribCsvFile();
   m_digitizer.info() << " - Loading deposition charge histogram from " << chargeDepFileName << endmsg;
 
   /* parse the csv file: header lines "# key: value", then one line per bin "lower edge,upper edge,depositions" with the

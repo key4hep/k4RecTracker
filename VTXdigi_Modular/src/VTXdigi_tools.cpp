@@ -8,6 +8,7 @@
 #include <DDSegmentation/Segmentation.h>
 #include <Parsers/Primitives.h>
 #include <array>
+#include <cstdlib>
 #include <edm4hep/Vector3d.h>
 #include <random>
 
@@ -79,6 +80,28 @@ std::string VectorToString(const dd4hep::rec::Vector3D& vec) {
   std::ostringstream oss;
   oss << "(" << vec.x() << ", " << vec.y() << ", " << vec.z() << ")";
   return oss.str();
+}
+
+std::string ExpandEnvironmentVariables(const std::string& str) {
+  std::string expanded;
+  std::size_t pos = 0; // first character not yet copied to expanded
+  while (true) {
+    const std::size_t start = str.find("${", pos);
+    if (start == std::string::npos)
+      break;
+    const std::size_t end = str.find('}', start + 2);
+    if (end == std::string::npos)
+      throw GaudiException("Unclosed \"${\" in \"" + str + "\".", "VTXdigi_tools::ExpandEnvironmentVariables()",
+                           StatusCode::FAILURE);
+    const std::string name = str.substr(start + 2, end - start - 2);
+    const char* value = std::getenv(name.c_str());
+    if (value == nullptr || *value == '\0')
+      throw GaudiException("Environment variable " + name + " in \"" + str + "\" is not set or empty.",
+                           "VTXdigi_tools::ExpandEnvironmentVariables()", StatusCode::FAILURE);
+    expanded += str.substr(pos, start - pos) + value;
+    pos = end + 1;
+  }
+  return expanded + str.substr(pos);
 }
 
 bool IsInsideVolume(const dd4hep::rec::Vector3D& pos, const std::array<double, 3>& dims, const double tolerance) {

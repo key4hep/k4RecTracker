@@ -85,6 +85,12 @@ struct VTXdigi_Modular final
    * IOptionsSvc::isSet() cannot tell whether the user set it. This func warns on every call! */
   double SimulationRangeCut() const;
 
+  /** @brief Deposition charge distribution file (ChargeDistribCsvFile) with ${VAR} expanded. Throws if VAR is not set
+   * or empty. */
+  inline std::string ChargeDistribCsvFile() const {
+    return VTXdigi_tools::ExpandEnvironmentVariables(m_path_chargeDistribCsvFile.value());
+  }
+
   inline std::string CCMap_FileName() const { return m_CCMap_FileName; }
 
   inline bool CCMap_IgnorePitch() const { return m_CCMap_ignorePitch.value(); }
@@ -222,6 +228,10 @@ private:
       this, "SimulationRangeCut", kUndefinedRangeCut,
       "Geant4 range cut of the simulation (in mm, ddsim: --physics.rangecut). If not set, 0.7 (ddsim default) is used, "
       "with a warning."};
+  Gaudi::Property<std::string> m_path_chargeDistribCsvFile{
+      this, "ChargeDistribCsvFile", "${K4RECTRACKER}/VTXdigi_Modular/chargeDepositionDistribution.csv",
+      "Deposition charge distribution file path. Expands ${VAR} strings correctly. Should be kept default, pointing "
+      "at installed file ${K4RECTRACKER}/VTXdigi_Modular/chargeDepositionDistribution.csv"};
 
   /* Charge Collection Map (CCMap) */
   Gaudi::Property<std::string> m_CCMap_FileName{this, "ChargeCollectionMap", "",

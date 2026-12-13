@@ -35,10 +35,8 @@ install(TARGETS ${PackageName}
   PUBLIC_HEADER DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/${CMAKE_PROJECT_NAME}" COMPONENT dev
 )
 
-# Charge distribution histogram is required at runtime, but we don't need to make it user-definable. This is my attempt to make it available everywhere with the code (locally and via SPACK / on CVMFS) ~ Jona
-set(VTXDIGI_DATA_SUBDIR "${CMAKE_INSTALL_DATADIR}/${CMAKE_PROJECT_NAME}/VTXdigi_Modular")
-install(FILES ${PROJECT_SOURCE_DIR}/data/chargeDepositionDistribution.csv DESTINATION ${VTXDIGI_DATA_SUBDIR})
-target_compile_definitions(${PackageName} PRIVATE VTXDIGI_MODULAR_DATADIR="${CMAKE_INSTALL_PREFIX}/${VTXDIGI_DATA_SUBDIR}")
+# Deposition charge distribution, required at runtime. The default of the ChargeDistribCsvFile property expects it at ${K4RECTRACKER}/VTXdigi_Modular/, with K4RECTRACKER = <prefix>/share/k4RecTracker
+install(FILES ${PROJECT_SOURCE_DIR}/data/chargeDepositionDistribution.csv DESTINATION ${CMAKE_INSTALL_DATADIR}/${CMAKE_PROJECT_NAME}/VTXdigi_Modular)
 
 # Tests
 

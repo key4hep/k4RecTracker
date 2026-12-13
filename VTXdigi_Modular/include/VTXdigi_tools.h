@@ -252,6 +252,10 @@ double ElectronProductionThreshold_keV(const double rangeCut_mm);
 
 std::string VectorToString(const dd4hep::rec::Vector3D& vec);
 
+/** @brief Replace every ${VAR} in str by the value of the environment variable VAR. Throws if VAR is not set or empty,
+ * or if a "${" is not closed. */
+std::string ExpandEnvironmentVariables(const std::string& str);
+
 /** @brief true if pos lies inside the box of full side lengths `dims` centred on the origin, enlarged by `tolerance` on
  * every side */
 bool IsInsideVolume(const dd4hep::rec::Vector3D& pos, const std::array<double, 3>& dims, const double tolerance);
