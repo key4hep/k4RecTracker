@@ -27,15 +27,14 @@ The exact modelling method is user-definable. For now the only realistic method 
 
 - `SimTrackHitCollectionName` - Input `SimTrackerHit` collection (eg. `["VertexBarrelCollection"]`).
   - Must be identical to the name of the DD4hep readout
+  - The readout selects the sensors to digitize: all sensitive surfaces (DDRec) whose volume belongs to this readout
 - `HeaderName` - Input `EventHeader` collection (eg. `["EventHeader"]`). Used to seed the random number generator per event, together with the `UniqueIDGenSvc` (which must be named `uidSvc`).
 - `TrackerHitCollectionName` - Output digiHit collection (EDM4hep `TrackerHitPlane`).
 - `SimTrkHitRelationsCollection` - Output link collection (EDM4hep `TrackerHitSimTrackerHitLink`).
 
 **Geometry**
 
-- `SubDetectorName` - Name of the subdetector (eg. `Vertex`). Required.
-- `SubDetectorChildName` - Name of the subdetector child (eg. `VertexBarrel`), if applicable. If undefined, the subdetector itself is assumed to contain layers as children.
-- `Layers` - Select which layers of the (sub)detector to be digitized (eg. `[0, 1, 2]`). Defaults to digitizing all layers of the subdetector. All selected layers must use the same sensor type (pitch, size and thickness). Use separate instances of the algorithm otherwise.
+- `Layers` - Select which layers of the readout to be digitized (eg. `[0, 1, 2]`). Defaults to digitizing all layers of the readout. All selected layers must use the same sensor type (pitch, size and thickness). Use separate instances of the algorithm otherwise.
 - `GeoSvcName` - Name of the GeoSvc instance. Defaults to `GeoSvc`.
 - `EncodingStringParameterName` - Name of the DD4hep constant that contains the cellID encoding string for tracking detectors. Defaults to `GlobalTrackerReadoutID`.
 
@@ -98,8 +97,6 @@ innervtxb_digitizer = VTXdigi_Modular(
     HeaderName = ["EventHeader"],
     SimTrkHitRelationsCollection = ["VTXBSimDigiLinks"],
     TrackerHitCollectionName = ["VTXBDigis"],
-    SubDetectorName = "Vertex",
-    SubDetectorChildName = "VertexBarrel",
 
     Layers = [0,1,2],
     ChargeCollectionMethod = "ChargeCollectionMap",
@@ -186,10 +183,10 @@ Non-exhaustive reference list of steps in the algorithm. I tried to include ever
 Runs once, before the event loop starts
 
 - Retrieve and check geometry
-  - Retrieve the parent of all layers (via `SubDetectorName->SubDetectorChildName` or `SubDetectorName` if no child is given)
-  - Retrieve the sensor parameters for a single sensor, check that all other sensors in the selected layers share this (rotation is not checked for every sensor)
+  - Find the sensors: all sensitive surfaces (DDRec) whose volume belongs to the readout `SimTrackHitCollectionName`. The available layers are taken from their volumeIDs
+  - Retrieve the sensor parameters for a single sensor, check that all other sensors in the selected layers share this (including pitch and rotation). Every sensitive surface must lie at the centre of its sensor (w = 0)
     - Pitch: from segmentation of the DD4hep readout
-    - Active volume dimensions: from the sensor's solid (Box or Trd1). Smallest dimension is the active thickness.
+    - Active volume dimensions: from the sensor's solid (Box or Trd1, other shapes are not supported). Smallest dimension is the active thickness. A Trd1 must be rectangular within 10 um.
       - This must not exceed the thickness of the sensitive surface, inactive material included
     - Rotation in local frame: sensor axes `u,v` → local axes `x,y`, sensor normal `n` → local axis `z`
 - Charge collector initialization. Reads relevant properties.

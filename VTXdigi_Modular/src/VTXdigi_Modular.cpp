@@ -3,11 +3,31 @@
 #include "VTXdigi_tools.h"
 #include <DDRec/CellIDPositionConverter.h>
 #include <GaudiKernel/RndmGenerators.h>
+#include <map>
+#include <set>
 
 DECLARE_COMPONENT(VTXdigi_Modular)
 
 using VTXdigi_tools::cm_to_mm;
 using VTXdigi_tools::mm_to_um;
+
+namespace {
+/* For a sensitive surface attached to a volume, get the name ofthe DD4hep readout of the volume. Empty if the volume is
+ * not sensitive. Throws if the surface is not a dd4hep::rec::Surface (only those reference their volume). */
+std::string GetSurfaceReadoutName(const dd4hep::rec::ISurface* surface) {
+  const auto* recSurface = dynamic_cast<const dd4hep::rec::Surface*>(surface);
+  if (!recSurface)
+    throw GaudiException("Surface is not a dd4hep::rec::Surface, cannot get its volume and readout.",
+                         "VTXdigi_Modular::GetSurfaceReadoutName()", StatusCode::FAILURE);
+  const dd4hep::Volume volume = recSurface->volume();
+  if (!volume.isSensitive())
+    return "";
+  const dd4hep::SensitiveDetector sensitiveDetector(volume.sensitiveDetector());
+  if (!sensitiveDetector.isValid() || !sensitiveDetector.readout().isValid())
+    return "";
+  return sensitiveDetector.readout().name();
+}
+} // namespace
 
 VTXdigi_Modular::VTXdigi_Modular(const std::string& name, ISvcLocator* svcLoc)
     : MultiTransformer(name, svcLoc,
@@ -80,6 +100,13 @@ VTXdigi_Modular::operator()(const edm4hep::SimTrackerHitCollection& simTrackerHi
                << simTrackerHit.getCellID() << " is not in a valid sensor volume. Skipping this hit." << endmsg;
         continue;
       }
+      if (m_sensorVolumeIDs.count(volumeID) == 0)
+        throw GaudiException("SimTrackerHit in event " + std::to_string(headers.at(0).getEventNumber()) +
+                                 " with cellID " + std::to_string(simTrackerHit.getCellID()) +
+                                 " is in sensor volumeID " + std::to_string(volumeID) +
+                                 ", which was not checked at initialization (no sensitive surface of readout " +
+                                 m_readoutName + " for this volumeID).",
+                             "VTXdigi_Modular::operator()", StatusCode::FAILURE);
 
       sensorSimHits[volumeID].emplace_back(simTrackerHit, volumeID,
                                            *this); // simTrackerHits are copied here. Pointers to these are passed
@@ -182,9 +209,9 @@ void VTXdigi_Modular::InitServicesAndGeometry() {
    *  - m_geoService
    *  - m_cellIdDecoder
    *  - m_detector
+   *  - m_readoutName
    *  - m_surfaceMap
    *  - m_volumeManager
-   *  - m_subDetector
    */
   if (m_threshold.value() < 0.f)
     throw GaudiException("Threshold " + std::to_string(m_threshold.value()) + " e- is negative.",
@@ -243,10 +270,6 @@ void VTXdigi_Modular::InitServicesAndGeometry() {
     throw GaudiException("Unable to get UniqueIDGenSvc from name 'uidSvc'.",
                          "VTXdigi_Modular::InitServicesAndGeometry()", StatusCode::FAILURE);
 
-  if (m_subDetName.value() == m_undefinedString)
-    throw GaudiException("Property SubDetectorName is not set!", "VTXdigi_Modular::InitServicesAndGeometry()",
-                         StatusCode::FAILURE);
-
   m_geoService = serviceLocator()->service(m_geoServiceName);
   if (!m_geoService)
     throw GaudiException("Unable to retrieve the GeoSvc", "VTXdigi_Modular::InitServicesAndGeometry()",
@@ -264,17 +287,34 @@ void VTXdigi_Modular::InitServicesAndGeometry() {
     throw GaudiException("Unable to retrieve the DD4hep detector from GeoSvc",
                          "VTXdigi_Modular::InitServicesAndGeometry()", StatusCode::FAILURE);
 
+  /* Readout of the simHit collection defines which sensors are digitized */
+  const auto simHitLocations = inputLocations("SimTrackHitCollectionName");
+  if (simHitLocations.size() != 1)
+    throw GaudiException("SimTrackHitCollectionName must contain exactly one collection name, got " +
+                             std::to_string(simHitLocations.size()),
+                         "VTXdigi_Modular::InitServicesAndGeometry()", StatusCode::FAILURE);
+  m_readoutName = simHitLocations.at(0);
+  // doing this->getProperty("SimTrackHitCollectionName", simHitCollectionName) returns a list in string-format which is
+  // horrible to use
+
+  const dd4hep::Detector::HandleMap readoutHandleMap = m_detector->readouts();
+  if (readoutHandleMap.find(m_readoutName) == readoutHandleMap.end())
+    throw GaudiException("Could not find readout matching SimTrackHitCollectionName \"" + m_readoutName +
+                             "\" in detector while checking geometry consistency.",
+                         "VTXdigi_Modular::InitServicesAndGeometry()", StatusCode::FAILURE);
+  debug() << " - Found readout \"" << m_readoutName << "\"." << endmsg;
+
   const dd4hep::rec::SurfaceManager* surfaceManager = m_detector->extension<dd4hep::rec::SurfaceManager>();
   if (!surfaceManager)
     throw GaudiException("Unable to retrieve the SurfaceManager from the DD4hep detector",
                          "VTXdigi_Modular::InitServicesAndGeometry()", StatusCode::FAILURE);
 
-  m_surfaceMap = surfaceManager->map(m_subDetName.value());
+  m_surfaceMap = surfaceManager->map("world"); // all surfaces of the detector. Sensors are selected by readout
   if (!m_surfaceMap) {
     debug() << "Available surface maps: " << endmsg;
     debug() << surfaceManager->toString() << endmsg;
-    throw GaudiException("Unable to retrieve the simSurface map for subdetector " + m_subDetName.value() +
-                             " (printed availabe surfaces above at debug level)",
+    throw GaudiException("Unable to retrieve the simSurface map \"world\" (printed availabe surfaces above at debug "
+                         "level)",
                          "VTXdigi_Modular::InitServicesAndGeometry()", StatusCode::FAILURE);
   }
 
@@ -291,9 +331,15 @@ void VTXdigi_Modular::InitServicesAndGeometry() {
      * local system axes (x_local, y_local, z_local) for the first sensor we find, then apply this to all sensors. Note
      * the local system axes are usually referred to as (u, v, w) == (x_local, y_local, z_local) */
 
+    /* first sensor of our readout (sensitive surface with a valid volumeID). Passive parts can have (non-sensitive)
+     * helper surfaces with volumeID 0 */
     auto surfaceMapIter = m_surfaceMap->begin();
+    while (surfaceMapIter != m_surfaceMap->end() &&
+           (surfaceMapIter->first == 0 || !surfaceMapIter->second->type().isSensitive() ||
+            GetSurfaceReadoutName(surfaceMapIter->second) != m_readoutName))
+      ++surfaceMapIter;
     if (surfaceMapIter == m_surfaceMap->end())
-      throw GaudiException("Surface map for subdetector " + m_subDetName.value() + " is empty.",
+      throw GaudiException("Found no sensitive surface with a valid volumeID for readout " + m_readoutName + ".",
                            "VTXdigi_Modular::InitServicesAndGeometry()", StatusCode::FAILURE);
     const dd4hep::rec::VolumeID volumeID = surfaceMapIter->first;
     const dd4hep::rec::ISurface* surface = surfaceMapIter->second;
@@ -347,30 +393,6 @@ void VTXdigi_Modular::InitServicesAndGeometry() {
             << endmsg;
   }
 
-  /* IDEA / Allegro:
-   *   - subDet is child of detector, eg. Vertex
-   *   - subDetChild is child of subDet, eg. VertexBarrel
-   *   - subDetChildChild are layers
-   * If this is not the case, layers might be direct children of subDet: */
-
-  debug() << " - Retrieving subdetector " << m_subDetName.value() << " from DD4hep detector..." << endmsg;
-  verbose() << "   - The detector has the following subDetectors: " << endmsg;
-  for (const auto& [subDetName, subDet] : m_detector->detectors()) {
-    verbose() << "   - " << subDetName << endmsg;
-  }
-
-  if (m_subDetChildName.value() != m_undefinedString) {
-    /* IDEA/Allegro setup */
-    const dd4hep::DetElement subDet = m_detector->detector(m_subDetName.value());
-    m_subDetector = subDet.child(m_subDetChildName.value());
-  } else {
-    /* layers are direct children of subDet */
-    m_subDetector = m_detector->detector(m_subDetName.value());
-  }
-  if (!m_subDetector)
-    throw GaudiException("Unable to retrieve the subdetector DetElement " + m_subDetName.value(),
-                         "VTXdigi_Modular::InitServicesAndGeometry()", StatusCode::FAILURE);
-
   debug() << " - Retrieved all necessary services and dd4hep detector elements." << endmsg;
 }
 
@@ -381,23 +403,36 @@ void VTXdigi_Modular::InitLayersAndSensors() {
    *  - m_pixelPitch
    *  - m_sensorActiveThickness
    *  - m_layers
+   *  - m_sensorVolumeIDs
    *  - */
-  verbose() << " - Retrieving layers, subdetector geometry, and sensor size and pitch..." << endmsg;
+  verbose() << " - Retrieving layers, sensors of readout " << m_readoutName << ", and sensor size and pitch..."
+            << endmsg;
 
-  /* Find layers that we want to digitize */
-  verbose() << "   - Determining relevant layers... " << endmsg;
-  std::vector<int> availableLayers;
-  for (const auto& [layerName, layerObj] : m_subDetector.children()) {
-    dd4hep::VolumeID layerVolumeID = layerObj.volumeID();
-    const int layer = m_cellIdDecoder->get(layerVolumeID, "layer");
-    availableLayers.push_back(layer);
+  /* Find all sensors of our readout: sensitive surfaces with a valid volumeID, whose volume belongs to the readout.
+   * This does not depend on the DetElement tree, which differs between detector builders */
+  verbose() << "   - Collecting sensors... " << endmsg;
+  std::map<dd4hep::DDSegmentation::VolumeID, const dd4hep::rec::ISurface*> readoutSensors; // volumeID -> surface
+  for (const auto& [volumeID, surface] : *m_surfaceMap) {
+    if (volumeID == 0 || !surface->type().isSensitive() || GetSurfaceReadoutName(surface) != m_readoutName)
+      continue;
+    if (!readoutSensors.emplace(volumeID, surface).second)
+      throw GaudiException("Found more than one sensitive surface with volumeID " + std::to_string(volumeID) +
+                               " in readout " + m_readoutName + ".",
+                           "VTXdigi_Modular::InitLayersAndSensors()", StatusCode::FAILURE);
   }
-  if (availableLayers.empty())
-    throw GaudiException("No layers found in subdetector " + m_subDetName.value(),
+  if (readoutSensors.empty())
+    throw GaudiException("No sensors (sensitive surfaces) found for readout " + m_readoutName,
                          "VTXdigi_Modular::InitLayersAndSensors()", StatusCode::FAILURE);
 
+  /* Find layers that we want to digitize. The layers are taken from the sensors' volumeIDs */
+  verbose() << "   - Determining relevant layers... " << endmsg;
+  std::set<int> availableLayerSet;
+  for (const auto& [volumeID, surface] : readoutSensors)
+    availableLayerSet.insert(GetLayer(volumeID));
+  const std::vector<int> availableLayers(availableLayerSet.begin(), availableLayerSet.end());
+
   if (m_layers.value().empty()) {
-    /* digitize all layers in m_subDetector */
+    /* digitize all layers of the readout */
     m_layers.value() = availableLayers;
   } else {
     /* If layers-to-digitize is specified: check that all requested layers exist */
@@ -405,7 +440,7 @@ void VTXdigi_Modular::InitLayersAndSensors() {
     for (const auto layer : m_layers.value()) {
       if (std::find(availableLayers.begin(), availableLayers.end(), layer) == availableLayers.end()) {
         throw GaudiException("Requested layer " + std::to_string(layer) +
-                                 " to digitize, but this layer does not exist in subdetector " + m_subDetName.value(),
+                                 " to digitize, but this layer does not exist in readout " + m_readoutName,
                              "VTXdigi_Modular::InitLayersAndSensors()", StatusCode::FAILURE);
       }
     }
@@ -413,33 +448,18 @@ void VTXdigi_Modular::InitLayersAndSensors() {
                "were found."
             << endmsg;
   }
-  info() << " - Digitizing " << m_layers.value().size() << " layers: " << m_layers.value() << " in subdetector "
-         << m_subDetName.value() << "." << endmsg;
+  info() << " - Digitizing " << m_layers.value().size() << " layers: " << m_layers.value() << " of readout "
+         << m_readoutName << "." << endmsg;
 
-  /* Get pixel pitch from the segmentation (from the readout that matches our simHitCollection)
+  /* Get pixel pitch from the segmentation of the readout
    *  I don't know of a better way to do this (that also works for the IDEA detector model) */
-  const auto simHitLocations = inputLocations("SimTrackHitCollectionName");
-  if (simHitLocations.size() != 1)
-    throw GaudiException("SimTrackHitCollectionName must contain exactly one collection name, got " +
-                             std::to_string(simHitLocations.size()),
-                         "VTXdigi_Modular::InitLayersAndSensors()", StatusCode::FAILURE);
-  const std::string simHitCollectionName = simHitLocations.at(0);
-  // doing this->getProperty("SimTrackHitCollectionName", simHitCollectionName) returns a list in string-format which is
-  // horrible to use
-
-  const dd4hep::Detector::HandleMap readoutHandleMap = m_detector->readouts();
-  if (readoutHandleMap.find(simHitCollectionName) == readoutHandleMap.end())
-    throw GaudiException("Could not find readout matching SimTrackHitCollectionName \"" + simHitCollectionName +
-                             "\" in detector while checking geometry consistency.",
-                         "VTXdigi_Modular::InitLayersAndSensors()", StatusCode::FAILURE);
-  debug() << "     - Found readout \"" << simHitCollectionName << "\". Getting segmentation." << endmsg;
-
-  const dd4hep::Segmentation& segmentation = m_detector->readout(simHitCollectionName).segmentation();
+  const dd4hep::Segmentation& segmentation = m_detector->readout(m_readoutName).segmentation();
   if (!segmentation.isValid())
-    throw GaudiException("Segmentation for readout " + simHitCollectionName + " is not valid.",
+    throw GaudiException("Segmentation for readout " + m_readoutName + " is not valid.",
                          "VTXdigi_Modular::InitLayersAndSensors()", StatusCode::FAILURE);
-  const auto cellDimensions = segmentation.cellDimensions(
-      0); // this assumes all cells have the same dimensions (ie. only one sensor type in this readout)
+  const auto cellDimensions =
+      segmentation.cellDimensions(0); // this assumes all cells have the same dimensions (ie. only one sensor type in
+                                      // this readout). Checked for every sensor below
   m_pixelPitch[0] = cellDimensions.at(0) * cm_to_mm;
   m_pixelPitch[1] = cellDimensions.at(1) * cm_to_mm;
 
@@ -447,177 +467,206 @@ void VTXdigi_Modular::InitLayersAndSensors() {
    * done in VTXdigi_Allpix2 master branch, but VERY clunky). This requires deep understanding of coordinate systems. I
    * think there is a easy way to do this. I have not figured it out yet */
 
-  /* Loop over all sensors in the subDetector and check that they have the same dimensions
-   *  This takes << 1s for the IDEA VTX */
+  /* Loop over all sensors in the selected layers and check that they have the same dimensions
+   *  This takes << 1s for the IDEA VXD */
   int sensorNumber = 0;
   bool membersDefined = false;
-  for (const auto& [layerKey, layerObj] : m_subDetector.children()) {
-    dd4hep::VolumeID layerVolumeID = layerObj.volumeID();
-    int layer = m_cellIdDecoder->get(layerVolumeID, "layer");
-    /* If list of layers is given: skip layers that are not on the list*/
-    if (!m_layers.value().empty()) {
-      if (std::find(m_layers.value().begin(), m_layers.value().end(), layer) == m_layers.value().end()) {
-        verbose() << "   - Skipping layer " << layerKey << " (layer " << layer << ", volumeID " << layerVolumeID
-                  << " with " << layerObj.children().size() << " modules) as it is not in the LayersToDigitize list."
-                  << endmsg;
-        continue;
-      }
+  for (const auto& [sensorVolumeID, surface] : readoutSensors) {
+    const int layer = GetLayer(sensorVolumeID);
+    if (std::find(m_layers.value().begin(), m_layers.value().end(), layer) == m_layers.value().end())
+      continue; // layer is not to be digitized
+    ++sensorNumber;
+    const dd4hep::DetElement sensorObj = m_volumeManager.lookupDetElement(sensorVolumeID);
+    const std::string sensorKey = sensorObj.path(); // for messages
+
+    // FIRST: find thickness of the active sensor volume
+    // using the active volume solid of this sensor
+    dd4hep::Volume sensorVolume = sensorObj.volume();
+    std::array<double, 3> solidDimensions{}; // dimensions of active volume. indices must not correspond to local
+                                             // sensor (u,v,w) axes, but might be swapped
+
+    float tolerance = 0.01f; // 10 um should be small enough to find geometry inconsistencies, but does not trip on
+                             // trapezoid weirdness in IDEA ultra light in O(2 um)
+
+    // sensorVolume.solid() returns a dd4hep::Solid_type<T> object, generalised as dd4hep::Solid. This can either be
+    // a box or a trapezoid (for sensors in IDEA / ALLEGRO). Check the exact type with isA<>: converting to a
+    // dd4hep::Box works for every ROOT shape (all derive from TGeoBBox) and gives the bounding box.
+    const dd4hep::Solid sensorSolid = sensorVolume.solid();
+    if (dd4hep::isA<dd4hep::Box>(sensorSolid)) {
+      const dd4hep::Box sensorBox = sensorSolid; // directions 0,1,2 do not necessarily correspond to the local
+                                                 // sensor u,v,w directions, but might be swapped.
+      solidDimensions[0] = sensorBox.x() * 2 * cm_to_mm;
+      solidDimensions[1] = sensorBox.y() * 2 * cm_to_mm;
+      solidDimensions[2] = sensorBox.z() * 2 * cm_to_mm;
+    } else if (dd4hep::isA<dd4hep::Trd1>(sensorSolid)) {
+      const dd4hep::Trd1 sensorTrd1 = sensorSolid;
+      // The x half-length goes from dX1 (at -dZ) to dX2 (at +dZ). The digitizer treats the sensor as a box, so the
+      // trapezoid must be almost a rectangle (eg. flat pieces of curved sensors are slightly wider on the outside)
+      if (std::abs(sensorTrd1.dX1() - sensorTrd1.dX2()) * cm_to_mm > tolerance)
+        throw GaudiException("Sensor " + sensorKey + " (volumeID " + std::to_string(sensorVolumeID) + ", layer " +
+                                 std::to_string(layer) + ", readout " + m_readoutName +
+                                 ") is a dd4hep::Trd1 that is not rectangular: its x half-lengths dX1 = " +
+                                 std::to_string(sensorTrd1.dX1() * cm_to_mm) +
+                                 " mm and dX2 = " + std::to_string(sensorTrd1.dX2() * cm_to_mm) +
+                                 " mm differ by more than the tolerance of " + std::to_string(tolerance) +
+                                 " mm. The digitizer treats every sensor as a box.",
+                             "VTXdigi_Modular::InitLayersAndSensors()", StatusCode::FAILURE);
+      solidDimensions[0] = (sensorTrd1.dX1() + sensorTrd1.dX2()) / 2 * 2 *
+                           cm_to_mm; // average of upper and lower base of trapezoid (= width at the centre, where
+                                     // the sensitive surface lies). Convert half-length in cm to full length in mm
+      solidDimensions[1] = sensorTrd1.dY() * 2 * cm_to_mm;
+      solidDimensions[2] = sensorTrd1.dZ() * 2 * cm_to_mm;
+    } else {
+      throw GaudiException("Unknown sensor solid type " + std::string(sensorSolid.type()) + " of sensor " + sensorKey +
+                               " (volumeID " + std::to_string(sensorVolumeID) + ", layer " + std::to_string(layer) +
+                               ", readout " + m_readoutName + ") (neither dd4hep::Box nor dd4hep::Trd1).",
+                           "VTXdigi_Modular::InitLayersAndSensors()", StatusCode::FAILURE);
     }
-    verbose() << "   - Found layer \"" << layerKey << "\" (layer " << layer << ", volumeID " << layerVolumeID << ", "
-              << layerObj.children().size() << " modules) for subDetector \"" << m_subDetName.value() << "\"."
+
+    const size_t thicknessIndex =
+        std::distance(solidDimensions.begin(), std::min_element(solidDimensions.begin(), solidDimensions.end()));
+    const double solidThickness = solidDimensions.at(thicknessIndex);
+    const double solidLength_0 = solidDimensions.at((thicknessIndex + 1) % 3);
+    const double solidLength_1 = solidDimensions.at((thicknessIndex + 2) % 3);
+
+    // SECOND: find lengths of the sensor (these will match the segmentation), and amount of inactive material above
+    // and below using the sensitive surface of this sensor (which lies in the middle of the active volume)
+    const double surfaceLength_u = surface->length_along_u() * cm_to_mm;
+    const double surfaceLength_v = surface->length_along_v() * cm_to_mm;
+    const double surfaceThickness_above =
+        surface->outerThickness() * cm_to_mm; // sensor thickness measured from w=0 upwards, including inactive
+                                              // material above the active volume.
+    const double surfaceThickness_below = surface->innerThickness() * cm_to_mm; // same, but below
+    // Note: the sensor local coordinate system (u,v,w) is centered on the active volume, so inactive material
+    // upper/lower might be assymetric
+
+    // THIRD: consistency checks on sensor dimensions
+    if (solidThickness > (surfaceThickness_above + surfaceThickness_below) + 1e-10) {
+      throw GaudiException("Solid sensor thickness " + std::to_string(solidThickness) +
+                               " mm is larger than total sensor thickness " + std::to_string(surfaceThickness_above) +
+                               " + " + std::to_string(surfaceThickness_below) + " = " +
+                               std::to_string(surfaceThickness_above + surfaceThickness_below) +
+                               " mm (including inactive material) in sensor " + sensorKey + " (volumeID " +
+                               std::to_string(sensorVolumeID) + ") in layer " + std::to_string(layer) + " of readout " +
+                               m_readoutName + ". This indicates an inconsistency in the geometry description.",
+                           "VTXdigi_Modular::InitLayersAndSensors()", StatusCode::FAILURE);
+    }
+
+    if (!((std::abs(solidLength_0 - surfaceLength_u) < tolerance) &&
+          (std::abs(solidLength_1 - surfaceLength_v) < tolerance)) &&
+        !((std::abs(solidLength_1 - surfaceLength_u) < tolerance) &&
+          (std::abs(solidLength_0 - surfaceLength_v) < tolerance))) {
+      throw GaudiException("Sensor solid (active volume) dimensions " + std::to_string(solidLength_0) + "mm and " +
+                               std::to_string(solidLength_1) +
+                               "mm could not be matched to sensitive surface dimensions (" +
+                               std::to_string(surfaceLength_u) + " x " + std::to_string(surfaceLength_v) +
+                               ") mm (including inactive material) within a tolerance of " + std::to_string(tolerance) +
+                               " mm. (sensor " + sensorKey + ", volumeID " + std::to_string(sensorVolumeID) +
+                               ", layer " + std::to_string(layer) + ", readout " + m_readoutName +
+                               "). This indicates an inconsistency in the geometry description.",
+                           "VTXdigi_Modular::InitLayersAndSensors()", StatusCode::FAILURE);
+    }
+
+    // The solid read above must be the volume of the sensitive surface
+    const auto* recSurface = dynamic_cast<const dd4hep::rec::Surface*>(surface); // checked in GetSurfaceReadoutName()
+    if (recSurface->volume().ptr() != sensorVolume.ptr())
+      throw GaudiException("The sensitive surface of sensor " + sensorKey + " (volumeID " +
+                               std::to_string(sensorVolumeID) + ", layer " + std::to_string(layer) + ", readout " +
+                               m_readoutName + ") is attached to volume " + recSurface->volume().name() +
+                               ", not to the sensor volume " + sensorVolume.name() + ".",
+                           "VTXdigi_Modular::InitLayersAndSensors()", StatusCode::FAILURE);
+
+    // The sensor frame used in the event loop (DetElement frame and m_sensorNormalRotation, which was found for the
+    // first sensor of the readout) must map the surface axes onto (u, v, n), and the surface origin onto the local
+    // origin: digiHits are placed at w = 0, which must be the sensitive surface
+    const double epsilon = 1.0e-6; // reasonable for comparing to 1, and for positions in mm (1 nm)
+    const TGeoHMatrix sensorTrafoMatrix =
+        VTXdigi_tools::ComputeSensorTrafoMatrix(sensorVolumeID, m_volumeManager, m_sensorNormalRotation);
+    const dd4hep::rec::Vector3D u_local = VTXdigi_tools::TrafoVec_global_local(surface->u().unit(), sensorTrafoMatrix);
+    const dd4hep::rec::Vector3D v_local = VTXdigi_tools::TrafoVec_global_local(surface->v().unit(), sensorTrafoMatrix);
+    const dd4hep::rec::Vector3D n_local =
+        VTXdigi_tools::TrafoVec_global_local(surface->normal().unit(), sensorTrafoMatrix);
+    if ((u_local - dd4hep::rec::Vector3D(1., 0., 0.)).r() > epsilon ||
+        (v_local - dd4hep::rec::Vector3D(0., 1., 0.)).r() > epsilon ||
+        (n_local - dd4hep::rec::Vector3D(0., 0., 1.)).r() > epsilon)
+      throw GaudiException(
+          "Sensor " + sensorKey + " (volumeID " + std::to_string(sensorVolumeID) + ", layer " + std::to_string(layer) +
+              ", readout " + m_readoutName + ") has local axes u " + VTXdigi_tools::VectorToString(u_local) + ", v " +
+              VTXdigi_tools::VectorToString(v_local) + ", n " + VTXdigi_tools::VectorToString(n_local) +
+              ". Expected u (1,0,0), v (0,1,0), n (0,0,1): its sensitive surface is oriented "
+              "differently in its DetElement frame than the one of the first sensor of the readout.",
+          "VTXdigi_Modular::InitLayersAndSensors()", StatusCode::FAILURE);
+    const dd4hep::rec::Vector3D origin_local =
+        VTXdigi_tools::Trafo_global_local(cm_to_mm * surface->origin(), sensorTrafoMatrix);
+    if (origin_local.r() > epsilon)
+      throw GaudiException("The sensitive surface of sensor " + sensorKey + " (volumeID " +
+                               std::to_string(sensorVolumeID) + ", layer " + std::to_string(layer) + ", readout " +
+                               m_readoutName + ") has its origin at " + VTXdigi_tools::VectorToString(origin_local) +
+                               " mm in the sensor frame, expected (0,0,0). digiHits are placed at the sensor "
+                               "centre (w = 0), which must be the sensitive surface.",
+                           "VTXdigi_Modular::InitLayersAndSensors()", StatusCode::FAILURE);
+
+    // Every sensor must have the pitch read from the segmentation for cell 0 (the CCMap is checked against it)
+    const auto sensorCellDimensions = segmentation.cellDimensions(sensorVolumeID);
+    if (std::abs(sensorCellDimensions.at(0) * cm_to_mm - m_pixelPitch[0]) > epsilon ||
+        std::abs(sensorCellDimensions.at(1) * cm_to_mm - m_pixelPitch[1]) > epsilon)
+      throw GaudiException(
+          "Sensor " + sensorKey + " (volumeID " + std::to_string(sensorVolumeID) + ", layer " + std::to_string(layer) +
+              ") has a pixel pitch of (" + std::to_string(sensorCellDimensions.at(0) * cm_to_mm) + " x " +
+              std::to_string(sensorCellDimensions.at(1) * cm_to_mm) + ") mm in the segmentation of readout " +
+              m_readoutName + ", but cell 0 has a pitch of (" + std::to_string(m_pixelPitch[0]) + " x " +
+              std::to_string(m_pixelPitch[1]) +
+              ") mm. This algorithm expects exactly one type of sensor per instance. Use "
+              "different instances of the algorithm if different layers consist of different "
+              "sensors.",
+          "VTXdigi_Modular::InitLayersAndSensors()", StatusCode::FAILURE);
+
+    // FOURTH: apply the parameters we found
+    if (!membersDefined) {
+      // For the first sensor we find, set the digitizer class members
+      m_sensorActiveThickness = solidThickness;
+      m_inactiveMaterialAbove = surfaceThickness_above - solidThickness / 2.f;
+      m_inactiveMaterialBelow = surfaceThickness_below - solidThickness / 2.f;
+
+      double pixelCountU = surfaceLength_u / m_pixelPitch[0];
+      double pixelCountV = surfaceLength_v / m_pixelPitch[1];
+      if (std::abs(pixelCountU - std::round(pixelCountU)) > 0.0001 ||
+          std::abs(pixelCountV - std::round(pixelCountV)) > 0.0001)
+        throw GaudiException("Sensor side length (" + std::to_string(surfaceLength_u) + " x " +
+                                 std::to_string(surfaceLength_v) + ") mm and pixel pitch (" +
+                                 std::to_string(m_pixelPitch[0]) + " x " + std::to_string(m_pixelPitch[1]) +
+                                 ") mm result in a non-integer pixel count (" + std::to_string(pixelCountU) + " x " +
+                                 std::to_string(pixelCountV) + ") in readout " + m_readoutName + ".",
+                             "VTXdigi_Modular::InitLayersAndSensors()", StatusCode::FAILURE);
+      m_pixelCount[0] = std::round(pixelCountU);
+      m_pixelCount[1] = std::round(pixelCountV);
+      membersDefined = true;
+      debug() << "     - Setting expected dimensions according to first found sensor. Key: " << sensorKey
+              << ", volumeID: " << sensorVolumeID << " (sensor " << sensorNumber << " in layer " << layer << ")"
               << endmsg;
-
-    for (const auto& [moduleKey, moduleObj] : layerObj.children()) {
-      for (const auto& [sensorKey, sensorObj] : moduleObj.children()) {
-        ++sensorNumber;
-
-        // FIRST: find thickness of the active sensor volume
-        // using the active volume solid of this sensor
-        dd4hep::VolumeID sensorVolumeID = sensorObj.volumeID();
-        dd4hep::Volume sensorVolume = sensorObj.volume();
-        std::array<double, 3> solidDimensions{}; // dimensions of active volume. indices must not correspond to local
-                                                 // sensor (u,v,w) axes, but might be swapped
-
-        // sensorVolume.solid() returns a dd4hep::Solid_type<T> object, generalised as dd4hep::Solid. This can either be
-        // a box or a trapezoid (for sensors in IDEA / ALLEGRO)
-        try {
-          dd4hep::Box sensorBox = sensorVolume.solid(); // directions 0,1,2 do not necessarily correspond to the local
-                                                        // sensor u,v,w directions, but might be swapped.
-          solidDimensions[0] = sensorBox.x() * 2 * cm_to_mm;
-          solidDimensions[1] = sensorBox.y() * 2 * cm_to_mm;
-          solidDimensions[2] = sensorBox.z() * 2 * cm_to_mm;
-
-          // verbose() << "     - Sensor \"" << sensorKey << "\" (layer " << layerKey << ", module " << moduleKey << ",
-          // volumeID " << sensorVolumeID << ") has a dd4hep::Box solid." << endmsg;
-        } catch (...) {
-          try {
-            dd4hep::Trd1 sensorTrd1 = sensorVolume.solid();
-            solidDimensions[0] = (sensorTrd1.dX1() + sensorTrd1.dX2()) / 2 * 2 *
-                                 cm_to_mm; // average of upper and lower base of trapezoid. Convert half-length in cm to
-                                           // full length in mm
-            solidDimensions[1] = sensorTrd1.dY() * 2 * cm_to_mm;
-            solidDimensions[2] = sensorTrd1.dZ() * 2 * cm_to_mm;
-            // Note: there is some weirdness in dX1() and dX2() with Trd1. I did not dig into this. Assume that these
-            // might be a bit funky. verbose() << "     - Sensor \"" << sensorKey << "\" (layer " << layerKey << ",
-            // module " << moduleKey << ", volumeID " << sensorVolumeID << ") has a dd4hep::Trd1 solid." << endmsg;
-          } catch (...) {
-            throw GaudiException("Unknown sensor solid type found (neither dd4hep::Box nor dd4hep::Trd1).",
-                                 "VTXdigi_Modular::InitLayersAndSensors()", StatusCode::FAILURE);
-          }
-        }
-
-        const size_t thicknessIndex =
-            std::distance(solidDimensions.begin(), std::min_element(solidDimensions.begin(), solidDimensions.end()));
-        const double solidThickness = solidDimensions.at(thicknessIndex);
-        const double solidLength_0 = solidDimensions.at((thicknessIndex + 1) % 3);
-        const double solidLength_1 = solidDimensions.at((thicknessIndex + 2) % 3);
-
-        // SECOND: find lengths of the sensor (these will match the segmentation), and amount of inactive material above
-        // and below using the sensitive surface of this sensor (which lies in the middle of the active volume)
-        const auto surfaceIt = m_surfaceMap->find(sensorObj.volumeID());
-        if (surfaceIt == m_surfaceMap->end()) {
-          throw GaudiException("Could not find surface for sensor " + sensorKey + " (volumeID " +
-                                   std::to_string(sensorVolumeID) + ") in layer " + std::to_string(layer) +
-                                   " of subDetector " + m_subDetName.value() + " while checking geometry consistency.",
-                               "VTXdigi_Modular::InitLayersAndSensors()", StatusCode::FAILURE);
-        }
-        dd4hep::rec::ISurface* surface = surfaceIt->second;
-        if (!surface) {
-          throw GaudiException("Surface pointer for sensor " + sensorKey + " (volumeID " +
-                                   std::to_string(sensorVolumeID) + ") in layer " + std::to_string(layer) +
-                                   " of subDetector " + m_subDetName.value() +
-                                   " is null while checking geometry consistency.",
-                               "VTXdigi_Modular::InitLayersAndSensors()", StatusCode::FAILURE);
-        }
-
-        const double surfaceLength_u = surface->length_along_u() * cm_to_mm;
-        const double surfaceLength_v = surface->length_along_v() * cm_to_mm;
-        const double surfaceThickness_above =
-            surface->outerThickness() * cm_to_mm; // sensor thickness measured from w=0 upwards, including inactive
-                                                  // material above the active volume.
-        const double surfaceThickness_below = surface->innerThickness() * cm_to_mm; // same, but below
-        // Note: the sensor local coordinate system (u,v,w) is centered on the active volume, so inactive material
-        // upper/lower might be assymetric
-
-        // THIRD: consistency checks on sensor dimensions
-        if (solidThickness > (surfaceThickness_above + surfaceThickness_below) + 1e-10) {
-          throw GaudiException(
-              "Solid sensor thickness " + std::to_string(solidThickness) +
-                  " mm is larger than total sensor thickness " + std::to_string(surfaceThickness_above) + " + " +
-                  std::to_string(surfaceThickness_below) + " = " +
-                  std::to_string(surfaceThickness_above + surfaceThickness_below) +
-                  " mm (including inactive material) in sensor " + sensorKey + " (volumeID " +
-                  std::to_string(sensorVolumeID) + ") in layer " + std::to_string(layer) + " of subDetector " +
-                  m_subDetName.value() + ". This indicates an inconsistency in the geometry description.",
-              "VTXdigi_Modular::InitLayersAndSensors()", StatusCode::FAILURE);
-        }
-
-        float tolerance = 0.01f; // 10 um should be small enough to find geometry inconsistencies, but does not trip on
-                                 // trapezoid weirdness in IDEA ultra light in O(2 um)
-        if (!((std::abs(solidLength_0 - surfaceLength_u) < tolerance) &&
-              (std::abs(solidLength_1 - surfaceLength_v) < tolerance)) &&
-            !((std::abs(solidLength_1 - surfaceLength_u) < tolerance) &&
-              (std::abs(solidLength_0 - surfaceLength_v) < tolerance))) {
-          throw GaudiException(
-              "Sensor solid (active volume) dimensions " + std::to_string(solidLength_0) + "mm and " +
-                  std::to_string(solidLength_1) + "mm could not be matched to sensitive surface dimensions (" +
-                  std::to_string(surfaceLength_u) + " x " + std::to_string(surfaceLength_v) +
-                  ") mm (including inactive material) within a tolerance of " + std::to_string(tolerance) +
-                  " mm. (sensor " + sensorKey + ", volumeID " + std::to_string(sensorVolumeID) + ", layer " +
-                  std::to_string(layer) + ", subDetector " + m_subDetName.value() +
-                  "). This indicates an inconsistency in the geometry description.",
-              "VTXdigi_Modular::InitLayersAndSensors()", StatusCode::FAILURE);
-        }
-
-        // FOURTH: apply the parameters we found
-        if (!membersDefined) {
-          // For the first sensor we find, set the digitizer class members
-          m_sensorActiveThickness = solidThickness;
-          m_inactiveMaterialAbove = surfaceThickness_above - solidThickness / 2.f;
-          m_inactiveMaterialBelow = surfaceThickness_below - solidThickness / 2.f;
-
-          double pixelCountU = surfaceLength_u / m_pixelPitch[0];
-          double pixelCountV = surfaceLength_v / m_pixelPitch[1];
-          if (std::abs(pixelCountU - std::round(pixelCountU)) > 0.0001 ||
-              std::abs(pixelCountV - std::round(pixelCountV)) > 0.0001)
-            throw GaudiException("Sensor side length (" + std::to_string(surfaceLength_u) + " x " +
-                                     std::to_string(surfaceLength_v) + ") mm and pixel pitch (" +
-                                     std::to_string(m_pixelPitch[0]) + " x " + std::to_string(m_pixelPitch[1]) +
-                                     ") mm result in a non-integer pixel count (" + std::to_string(pixelCountU) +
-                                     " x " + std::to_string(pixelCountV) + ") in subDetector " + m_subDetName.value() +
-                                     ".",
-                                 "VTXdigi_Modular::InitLayersAndSensors()", StatusCode::FAILURE);
-          m_pixelCount[0] = std::round(pixelCountU);
-          m_pixelCount[1] = std::round(pixelCountV);
-          membersDefined = true;
-          debug() << "     - Setting expected dimensions according to first found sensor. Key: " << sensorKey
-                  << ", volumeID: " << sensorVolumeID << " (sensor " << sensorNumber << " in layer " << layer << ")"
-                  << endmsg;
-          debug() << "       - Solid:  thickness " << solidThickness << "mm,  lengths " << solidLength_0 << " / "
-                  << solidLength_1 << "mm (arbitray ordering)" << endmsg;
-          debug() << "       - Sensitive surface:  thickness " << surfaceThickness_above << "mm / "
-                  << surfaceThickness_below << "mm (above/below 0),  lengths " << surfaceLength_u << "mm / "
-                  << surfaceLength_v << "mm (u/v)" << endmsg;
-        } else {
-          // For all other sensors: check for consistency with first sensor
-          if (std::abs(surfaceLength_u - m_pixelCount[0] * m_pixelPitch[0]) > 0.001 ||
-              std::abs(surfaceLength_v - m_pixelCount[1] * m_pixelPitch[1]) > 0.001 ||
-              std::abs(solidThickness - m_sensorActiveThickness) > 0.001)
-            throw GaudiException(
-                "Sensor dimension mismatch found in sensor " + sensorKey + " (volumeID " +
-                    std::to_string(sensorVolumeID) + ") in layer " + std::to_string(layer) + " of subDetector " +
-                    m_subDetName.value() + ": expected dimensions of (" +
-                    std::to_string(m_pixelCount[0] * m_pixelPitch[0]) + " x " +
-                    std::to_string(m_pixelCount[1] * m_pixelPitch[1]) + " x " +
-                    std::to_string(m_sensorActiveThickness) + ") mm3, but found (" + std::to_string(surfaceLength_u) +
-                    " x " + std::to_string(surfaceLength_v) + " x " + std::to_string(solidThickness) +
-                    ") mm3. This algorithm expects exactly one type of sensor per subDetector. Use different instances "
-                    "of the algorithm if different layers consist of different sensors.",
-                "VTXdigi_Modular::InitLayersAndSensors()", StatusCode::FAILURE);
-        }
-      } // loop over sensors
-    } // loop over modules
-  } // loop over layers
+      debug() << "       - Solid:  thickness " << solidThickness << "mm,  lengths " << solidLength_0 << " / "
+              << solidLength_1 << "mm (arbitray ordering)" << endmsg;
+      debug() << "       - Sensitive surface:  thickness " << surfaceThickness_above << "mm / "
+              << surfaceThickness_below << "mm (above/below 0),  lengths " << surfaceLength_u << "mm / "
+              << surfaceLength_v << "mm (u/v)" << endmsg;
+    } else {
+      // For all other sensors: check for consistency with first sensor
+      if (std::abs(surfaceLength_u - m_pixelCount[0] * m_pixelPitch[0]) > 0.001 ||
+          std::abs(surfaceLength_v - m_pixelCount[1] * m_pixelPitch[1]) > 0.001 ||
+          std::abs(solidThickness - m_sensorActiveThickness) > 0.001)
+        throw GaudiException(
+            "Sensor dimension mismatch found in sensor " + sensorKey + " (volumeID " + std::to_string(sensorVolumeID) +
+                ") in layer " + std::to_string(layer) + " of readout " + m_readoutName + ": expected dimensions of (" +
+                std::to_string(m_pixelCount[0] * m_pixelPitch[0]) + " x " +
+                std::to_string(m_pixelCount[1] * m_pixelPitch[1]) + " x " + std::to_string(m_sensorActiveThickness) +
+                ") mm3, but found (" + std::to_string(surfaceLength_u) + " x " + std::to_string(surfaceLength_v) +
+                " x " + std::to_string(solidThickness) +
+                ") mm3. This algorithm expects exactly one type of sensor per instance. Use different instances "
+                "of the algorithm if different layers consist of different sensors.",
+            "VTXdigi_Modular::InitLayersAndSensors()", StatusCode::FAILURE);
+    }
+    m_sensorVolumeIDs.insert(sensorVolumeID);
+  } // loop over sensors
 
   info() << " - Retrieved sensor parameters: area (" << m_pixelCount[0] * m_pixelPitch[0] << " x "
          << m_pixelCount[1] * m_pixelPitch[1] << ") mm2, thickness " << m_sensorActiveThickness << " mm with ("

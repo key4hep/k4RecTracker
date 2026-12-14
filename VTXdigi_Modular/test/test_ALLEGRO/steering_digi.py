@@ -18,7 +18,6 @@ vtxb_digitizer = VTXdigi_Modular(
     HeaderName=["EventHeader"],
     SimTrkHitRelationsCollection=["VTXBSimDigiLinks"],
     TrackerHitCollectionName=["VTXBDigis"],
-    SubDetectorName="VertexInnerBarrel",
     Clusterize=True,
     Layers=[0, 1, 2],
     ChargeCollectionMethod="ChargeCollectionMap",

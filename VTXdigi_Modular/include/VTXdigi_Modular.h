@@ -30,6 +30,7 @@
 // C++ STL
 #include <array>
 #include <cmath>
+#include <unordered_set>
 
 /** @class VTXdigi_Modular
  *
@@ -152,15 +153,6 @@ private:
 
   /* -- Properties -- */
 
-  const std::string m_undefinedString = "UNDEFINED";
-
-  Gaudi::Property<std::string> m_subDetName{this, "SubDetectorName", m_undefinedString,
-                                            "Name of the subdetector (eg. \"Vertex\")"};
-  Gaudi::Property<std::string> m_subDetChildName{
-      this, "SubDetectorChildName", m_undefinedString,
-      "Name of the subdetector child (eg. \"VertexBarrel\"), if applicable. If undefined, the subdetector itself is "
-      "assumed to contain layers as children."};
-
   Gaudi::Property<std::string> m_geoServiceName{this, "GeoSvcName", "GeoSvc", "The name of the GeoSvc instance"};
   Gaudi::Property<std::string> m_encodingStringVariable{
       this, "EncodingStringParameterName", "GlobalTrackerReadoutID",
@@ -255,9 +247,12 @@ private:
   std::unique_ptr<dd4hep::DDSegmentation::BitFieldCoder> m_cellIdDecoder;
   std::unique_ptr<dd4hep::rec::CellIDPositionConverter> m_cellIDPositionConverter;
   const dd4hep::Detector* m_detector = nullptr;
-  const dd4hep::rec::SurfaceMap* m_surfaceMap; // map from volumeID to simSurface (dd4hep::rec::ISurface*)
+  const dd4hep::rec::SurfaceMap* m_surfaceMap; // map from volumeID to simSurface (dd4hep::rec::ISurface*), whole
+                                               // detector ("world" map)
   dd4hep::VolumeManager m_volumeManager;       // volume manager to get the physical cell sensitive volume
-  dd4hep::DetElement m_subDetector;            // subdetector DetElement. contains layers as children
+  std::string m_readoutName; // DD4hep readout of the simHits (= SimTrackHitCollectionName). Selects the sensors.
+  std::unordered_set<dd4hep::DDSegmentation::VolumeID>
+      m_sensorVolumeIDs; // all sensors in the digitized layers, created in InitLayersAndSensors()
 
   /* -- Member variables -- */
 
