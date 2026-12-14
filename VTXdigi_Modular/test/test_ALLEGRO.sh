@@ -34,7 +34,7 @@ File_Detector="${K4GEO}/FCCee/ALLEGRO/compact/ALLEGRO_o1_v03/ALLEGRO_o1_v03.xml"
 File_SimOutput="simHits.root"
 
 File_DigiSteering="${Dir_TestSrc}/test_ALLEGRO/steering_digi.py"
-File_CCMap_creation_script="${Dir_TestSrc}/tools/generate-dummy-CCMap.py"
+File_CCMap_creation_script="${Dir_TestSrc}/generate-dummy-CCMap.py"
 File_CCMap="ccmap.init"
 File_DigiOutput="output.root"
 

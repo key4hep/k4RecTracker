@@ -39,7 +39,7 @@ File_SimOutput="simHits.root"
 
 File_DigiSteering="${Dir_TestSrc}/test_SingleSensor/steering_digi.py"
 File_DigiSteering_Overrides="${Dir_TestSrc}/test_SingleSensor/steering_digi_overrides.py"
-File_CCMap_creation_script="${Dir_TestSrc}/tools/generate-dummy-CCMap.py"
+File_CCMap_creation_script="${Dir_TestSrc}/generate-dummy-CCMap.py"
 File_CCMap="ccmap.init"
 File_DigiOutput="output.root"
 
