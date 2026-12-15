@@ -19,6 +19,12 @@
 
 #include "GenfitTrack.h"
 
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <numbers>
+#include <numeric>
+
 namespace GenfitInterface {
 
 GenfitTrack::GenfitTrack(const edm4hep::Track& track, const bool skipTrackOrdering,
@@ -137,6 +143,1010 @@ void GenfitTrack::OrderHits(const edm4hep::Track& track, bool skipTrackOrdering)
 
     m_lastHitReferencePoint = TVector3(pos.x * dd4hep::mm, pos.y * dd4hep::mm, pos.z * dd4hep::mm);
   }
+}
+
+/**
+ * @brief Order hits by their 3D distance from the start of the track (copy of OrderHits).
+ *
+ * The start is the hit with the smallest transverse distance from the reference point; the hits
+ * are then sorted by their 3D distance from the start. With the reference point at the origin
+ * this is the order of OrderHits.
+ *
+ * The reference point is the origin, or, for a displaced track (the hit closest to the origin lies
+ * outside RadiusForDisplacedTracking, if > 0), that closest hit.
+ *
+ * @param hitIndices indices of the hits of m_edm4hepTrack to order.
+ * @param RadiusForDisplacedTracking radius [cm] of the prompt region; <= 0 treats every track as
+ *        prompt (reference point at the origin).
+ * @param KeepFirstArc if true, the order is cut to the first arc: it stops at the first full
+ *        turn of psi, the angle around the circle fitted to the given hits accumulated along the
+ *        order, or where phi_local = |psi| restarts near 0 (sawtooth) before a full turn; the cut
+ *        is applied only if it keeps at least 3 hits, and only if the order is geometrically
+ *        ordered (mean |dphi| between consecutive hits at most 0.5 rad).
+ * @return the same indices ordered by distance from the start.
+ */
+std::vector<std::size_t> GenfitTrack::OrderByNeighbouringDistance(const std::vector<std::size_t>& hitIndices,
+                                                                  double RadiusForDisplacedTracking,
+                                                                  bool KeepFirstArc) const {
+
+  const auto hits = m_edm4hepTrack.getTrackerHits();
+  const std::size_t N = hitIndices.size();
+  if (N < 3) {
+    return hitIndices;
+  }
+
+  // Reference point [mm]: the origin, or for a displaced track (the hit closest to the origin lies
+  // outside RadiusForDisplacedTracking, if > 0) that closest hit
+  double refX = 0., refY = 0.;
+  double closestDist2 = std::numeric_limits<double>::max();
+  std::size_t closestHit = 0;
+  for (std::size_t k = 0; k < N; ++k) {
+    const auto p = hits[hitIndices[k]].getPosition();
+    const double d2 = p.x * p.x + p.y * p.y + p.z * p.z;
+    if (d2 < closestDist2) {
+      closestDist2 = d2;
+      closestHit = k;
+    }
+  }
+  if (RadiusForDisplacedTracking > 0. && std::sqrt(closestDist2) * dd4hep::mm > RadiusForDisplacedTracking) {
+    const auto p = hits[hitIndices[closestHit]].getPosition();
+    refX = p.x;
+    refY = p.y;
+  }
+
+  // Start: the hit with the smallest transverse distance from the reference point
+  double rMin = std::numeric_limits<double>::max();
+  double firstX = 0., firstY = 0., firstZ = 0.;
+  for (const std::size_t idx : hitIndices) {
+    const auto p = hits[idx].getPosition();
+    const double r = std::hypot(p.x - refX, p.y - refY);
+    if (r < rMin) {
+      rMin = r;
+      firstX = p.x;
+      firstY = p.y;
+      firstZ = p.z;
+    }
+  }
+
+  // Sort by the 3D distance from the start
+  std::vector<std::pair<float, std::size_t>> distIndex;
+  distIndex.reserve(N);
+  for (const std::size_t idx : hitIndices) {
+    const auto p = hits[idx].getPosition();
+    distIndex.emplace_back(std::hypot(p.x - firstX, p.y - firstY, p.z - firstZ), idx);
+  }
+  std::ranges::sort(distIndex, {}, &std::pair<float, std::size_t>::first);
+
+  std::vector<std::size_t> ordered;
+  ordered.reserve(N);
+  for (const auto& [_, idx] : distIndex) {
+    ordered.push_back(idx);
+  }
+  // First arc: up to the first full turn of the unwrapped angle psi, or to the sawtooth restart
+  // of phi_local = |psi| near 0 before a full turn is accumulated
+  if (KeepFirstArc) {
+    // Circle fitted to the xy positions of the given hits, for the angle around its center
+    std::vector<Point2D_xy> points_arc;
+    points_arc.reserve(N);
+    for (const std::size_t idx : hitIndices) {
+      const auto pos = hits[idx].getPosition();
+      points_arc.emplace_back(pos.x, pos.y);
+    }
+    const FastCircleFit arcCircle(points_arc);
+    const double x0 = arcCircle.x0();
+    const double y0 = arcCircle.y0();
+
+    // Gate: no cut if the order is not geometrically ordered (mean |dphi| between consecutive
+    // hits above 0.5 rad), since the sawtooth would then be meaningless
+    double sumStep = 0.;
+    for (std::size_t k = 1; k < N; ++k) {
+      const auto before = hits[ordered[k - 1]].getPosition();
+      const auto after = hits[ordered[k]].getPosition();
+      double dphi = std::atan2(after.y - y0, after.x - x0) - std::atan2(before.y - y0, before.x - x0);
+      dphi -= 2. * std::numbers::pi * std::round(dphi / (2. * std::numbers::pi)); // wrap to (-pi, pi]
+      sumStep += std::abs(dphi);
+    }
+    const bool geometricallyOrdered = sumStep / static_cast<double>(N - 1) <= 0.5;
+
+    std::size_t wrap = N;
+    double psi = 0., peak = 0.;
+    auto previous = hits[ordered[0]].getPosition();
+    for (std::size_t k = 1; geometricallyOrdered && k < N; ++k) {
+      const auto current = hits[ordered[k]].getPosition();
+      double dphi = std::atan2(current.y - y0, current.x - x0) - std::atan2(previous.y - y0, previous.x - x0);
+      dphi -= 2. * std::numbers::pi * std::round(dphi / (2. * std::numbers::pi)); // wrap to (-pi, pi]
+      psi += dphi;
+      previous = current;
+
+      if (std::abs(psi) >= 2. * std::numbers::pi) {
+        wrap = k;
+        break;
+      }
+
+      const double phiLocal = std::abs(psi); // |psi| < 2*pi here
+      if (k > 1 && peak - phiLocal > std::numbers::pi && phiLocal < std::numbers::pi / 2.) {
+        wrap = k;
+        break;
+      }
+      peak = std::max(peak, phiLocal);
+    }
+
+    // Only the first arc if it has at least 3 hits, all the hits otherwise
+    if (wrap < N && wrap >= 3) {
+      ordered.resize(wrap);
+    }
+  }
+
+  return ordered;
+}
+
+/**
+ * @brief Order hits along the trajectory of a spiraling track, by following the track in the
+ *        (phi, r) plane around the xy circle center.
+ *
+ * OrderHits sorts by distance from the innermost hit, which is only valid up to the first
+ * turning point: for a looper the hits of later turns interleave in distance. Here a circle is
+ * fitted to the xy positions of the given hits, and each hit gets its angle phi and radius r
+ * around the circle center. In this plane the trajectory is a continuous curve: along one turn r
+ * changes slowly (the center of each turn drifts as the track loses energy), and phi advances
+ * by about one degree per hit. The order follows that curve:
+ *   1. it starts at the anchor, the hit closest to the reference point (3D distance);
+ *   2. the rotation sense is the one with more hits in the first 0.5 rad after the anchor within
+ *      15 mm of its radius (the track leaves the anchor in one sense only); counterclockwise on
+ *      a tie;
+ *   3. the next hit is the unused one with the smallest positive angular advance, up to 1.75 rad
+ *      (about 100 deg, to bridge the gaps between subdetectors), whose radius is within 15 mm of
+ *      the radius trend of the current piece of curve (straight line in r against the angle
+ *      accumulated along the piece, fitted to its last 20 hits; the mean radius of the piece
+ *      while it has fewer than 5 hits);
+ *   4. if no hit qualifies, the piece ends and a new piece starts at the unused hit with the
+ *      smallest positive angular advance, whatever its radius.
+ * After one revolution the curve continues on the hits of the next turn that were left unused,
+ * so the turns are not interleaved as long as they are separated in r by more than the hit
+ * scatter (about 5 mm in the drift chamber). The order is returned without any check of its
+ * quality.
+ *
+ * Unlike the looper treatment of the fitter, no pT gate is applied: the caller decides to which
+ * tracks this ordering applies.
+ *
+ * The reference point is the origin, or, for a displaced track (the hit closest to the origin lies
+ * outside RadiusForDisplacedTracking, if > 0), that closest hit.
+ *
+ * @param hitIndices indices of the hits of m_edm4hepTrack to order.
+ * @param RadiusForDisplacedTracking radius [cm] of the prompt region; <= 0 treats every track as
+ *        prompt (reference point at the origin).
+ * @param KeepFirstArc if true, the order is cut to the first arc: it stops at the first full
+ *        turn of psi, the angle around the circle fitted to the given hits accumulated along the
+ *        order, or where phi_local = |psi| restarts near 0 (sawtooth) before a full turn; the cut
+ *        is applied only if it keeps at least 3 hits, and only if the order is geometrically
+ *        ordered (mean |dphi| between consecutive hits at most 0.5 rad).
+ * @return the same indices in trajectory order (the input order only for fewer than 3 hits or a
+ *         failed circle fit).
+ */
+std::vector<std::size_t> GenfitTrack::OrderHitsByTrajectory(const std::vector<std::size_t>& hitIndices,
+                                                            double RadiusForDisplacedTracking,
+                                                            bool KeepFirstArc) const {
+
+  const auto hits = m_edm4hepTrack.getTrackerHits();
+  const std::size_t N = hitIndices.size();
+  if (N < 3) {
+    return hitIndices;
+  }
+
+  // Reference point [mm]: the origin, or for a displaced track (the hit closest to the origin lies
+  // outside RadiusForDisplacedTracking, if > 0) that closest hit
+  double refX = 0., refY = 0., refZ = 0.;
+  double closestDist2 = std::numeric_limits<double>::max();
+  std::size_t closestHit = 0;
+  for (std::size_t k = 0; k < N; ++k) {
+    const auto p = hits[hitIndices[k]].getPosition();
+    const double d2 = p.x * p.x + p.y * p.y + p.z * p.z;
+    if (d2 < closestDist2) {
+      closestDist2 = d2;
+      closestHit = k;
+    }
+  }
+  if (RadiusForDisplacedTracking > 0. && std::sqrt(closestDist2) * dd4hep::mm > RadiusForDisplacedTracking) {
+    const auto p = hits[hitIndices[closestHit]].getPosition();
+    refX = p.x;
+    refY = p.y;
+    refZ = p.z;
+  }
+
+  std::vector<Point2D_xy> points_xy;
+  points_xy.reserve(N);
+  for (const std::size_t idx : hitIndices) {
+    const auto pos = hits[idx].getPosition();
+    points_xy.emplace_back(pos.x, pos.y);
+  }
+
+  const FastCircleFit circle(points_xy);
+  const double rho = circle.rho();
+  if (!std::isfinite(rho) || rho <= 0.) {
+    return hitIndices;
+  }
+
+  // Angle and radius around the circle center, per position k of hitIndices
+  const double x0 = circle.x0();
+  const double y0 = circle.y0();
+  std::vector<double> phi_val(N), r_val(N);
+  for (std::size_t k = 0; k < N; ++k) {
+    phi_val[k] = std::atan2(points_xy[k].y - y0, points_xy[k].x - x0);
+    r_val[k] = std::hypot(points_xy[k].x - x0, points_xy[k].y - y0);
+  }
+
+  // Anchor: the start of the trajectory, i.e. the hit closest to the reference point
+  std::size_t anchor = 0;
+  double bestDist = std::numeric_limits<double>::max();
+  for (std::size_t k = 0; k < N; ++k) {
+    const auto p = hits[hitIndices[k]].getPosition();
+    const double d = std::hypot(p.x - refX, p.y - refY, p.z - refZ);
+    if (d < bestDist) {
+      bestDist = d;
+      anchor = k;
+    }
+  }
+
+  constexpr double kRTol = 15.0;           // [mm] max distance of a hit from the radius trend
+  constexpr double kMaxAdvance = 1.75;     // [rad] max angular step inside a piece of curve
+  constexpr double kSenseWindow = 0.5;     // [rad] angular window after the anchor for the sense
+  constexpr std::size_t kTrendHits = 20;   // last hits of the piece used for the radius trend
+  constexpr std::size_t kMinTrendHits = 5; // below this the trend is the mean radius of the piece
+
+  // Rotation sense: the one with more hits just after the anchor at about its radius
+  std::size_t aheadPos = 0;
+  std::size_t aheadNeg = 0;
+  for (std::size_t k = 0; k < N; ++k) {
+    if (k == anchor || std::abs(r_val[k] - r_val[anchor]) > kRTol) {
+      continue;
+    }
+    const double dPhi = phi_val[k] - phi_val[anchor];
+    const double dpsi = dPhi - 2. * std::numbers::pi * std::round(dPhi / (2. * std::numbers::pi));
+    if (dpsi > 0. && dpsi <= kSenseWindow) {
+      ++aheadPos;
+    } else if (dpsi < 0. && -dpsi <= kSenseWindow) {
+      ++aheadNeg;
+    }
+  }
+  const double dir = (aheadNeg > aheadPos) ? -1. : 1.;
+
+  // Follow the curve from the anchor
+  std::vector<bool> used(N, false);
+  std::vector<std::size_t> seq;
+  seq.reserve(N);
+  std::vector<std::size_t> pieceHits; // hits of the current piece of curve
+  std::vector<double> pieceAngle;     // angle accumulated along the piece [rad]
+  used[anchor] = true;
+  seq.push_back(anchor);
+  pieceHits.push_back(anchor);
+  pieceAngle.push_back(0.);
+  std::size_t cur = anchor;
+
+  while (seq.size() < N) {
+    // Radius trend of the piece: r = intercept + slope * angle
+    double slope = 0.;
+    double intercept = 0.;
+    const std::size_t nPiece = pieceHits.size();
+    if (nPiece >= kMinTrendHits) {
+      const std::size_t first = nPiece - std::min(kTrendHits, nPiece);
+      const double n = static_cast<double>(nPiece - first);
+      double sumA = 0., sumR = 0., sumAA = 0., sumAR = 0.;
+      for (std::size_t i = first; i < nPiece; ++i) {
+        sumA += pieceAngle[i];
+        sumR += r_val[pieceHits[i]];
+        sumAA += pieceAngle[i] * pieceAngle[i];
+        sumAR += pieceAngle[i] * r_val[pieceHits[i]];
+      }
+      const double denominator = n * sumAA - sumA * sumA;
+      if (denominator > 0.) {
+        slope = (n * sumAR - sumA * sumR) / denominator;
+      }
+      intercept = (sumR - slope * sumA) / n;
+    } else {
+      for (const std::size_t i : pieceHits) {
+        intercept += r_val[i];
+      }
+      intercept /= static_cast<double>(nPiece);
+    }
+
+    // Next hit on the curve: smallest positive angular advance, radius on the trend
+    std::size_t next = N;
+    double nextAdvance = std::numeric_limits<double>::max();
+    for (std::size_t j = 0; j < N; ++j) {
+      if (used[j]) {
+        continue;
+      }
+      const double dPhi = phi_val[j] - phi_val[cur];
+      const double advance = (dPhi - 2. * std::numbers::pi * std::round(dPhi / (2. * std::numbers::pi))) * dir;
+      if (advance <= 0. || advance > kMaxAdvance || advance >= nextAdvance) {
+        continue;
+      }
+      const double rPredicted = intercept + slope * (pieceAngle.back() + advance);
+      if (std::abs(r_val[j] - rPredicted) <= kRTol) {
+        next = j;
+        nextAdvance = advance;
+      }
+    }
+
+    if (next < N) {
+      pieceAngle.push_back(pieceAngle.back() + nextAdvance);
+      pieceHits.push_back(next);
+    } else {
+      // End of the piece: the new piece starts at the unused hit with the smallest positive advance
+      for (std::size_t j = 0; j < N; ++j) {
+        if (used[j]) {
+          continue;
+        }
+        const double dPhi = phi_val[j] - phi_val[cur];
+        double advance = (dPhi - 2. * std::numbers::pi * std::round(dPhi / (2. * std::numbers::pi))) * dir;
+        if (advance <= 1e-9) {
+          advance += 2. * std::numbers::pi;
+        }
+        if (advance < nextAdvance) {
+          next = j;
+          nextAdvance = advance;
+        }
+      }
+      pieceHits.assign(1, next);
+      pieceAngle.assign(1, 0.);
+    }
+    used[next] = true;
+    seq.push_back(next);
+    cur = next;
+  }
+
+  std::vector<std::size_t> ordered;
+  ordered.reserve(N);
+  for (const std::size_t k : seq) {
+    ordered.push_back(hitIndices[k]);
+  }
+  // First arc: up to the first full turn of the unwrapped angle psi, or to the sawtooth restart
+  // of phi_local = |psi| near 0 before a full turn is accumulated
+  if (KeepFirstArc) {
+    // Gate: no cut if the order is not geometrically ordered (mean |dphi| between consecutive
+    // hits above 0.5 rad), since the sawtooth would then be meaningless
+    double sumStep = 0.;
+    for (std::size_t k = 1; k < N; ++k) {
+      const auto before = hits[ordered[k - 1]].getPosition();
+      const auto after = hits[ordered[k]].getPosition();
+      double dphi = std::atan2(after.y - y0, after.x - x0) - std::atan2(before.y - y0, before.x - x0);
+      dphi -= 2. * std::numbers::pi * std::round(dphi / (2. * std::numbers::pi)); // wrap to (-pi, pi]
+      sumStep += std::abs(dphi);
+    }
+    const bool geometricallyOrdered = sumStep / static_cast<double>(N - 1) <= 0.5;
+
+    std::size_t wrap = N;
+    double psi = 0., peak = 0.;
+    auto previous = hits[ordered[0]].getPosition();
+    for (std::size_t k = 1; geometricallyOrdered && k < N; ++k) {
+      const auto current = hits[ordered[k]].getPosition();
+      double dphi = std::atan2(current.y - y0, current.x - x0) - std::atan2(previous.y - y0, previous.x - x0);
+      dphi -= 2. * std::numbers::pi * std::round(dphi / (2. * std::numbers::pi)); // wrap to (-pi, pi]
+      psi += dphi;
+      previous = current;
+
+      if (std::abs(psi) >= 2. * std::numbers::pi) {
+        wrap = k;
+        break;
+      }
+
+      const double phiLocal = std::abs(psi); // |psi| < 2*pi here
+      if (k > 1 && peak - phiLocal > std::numbers::pi && phiLocal < std::numbers::pi / 2.) {
+        wrap = k;
+        break;
+      }
+      peak = std::max(peak, phiLocal);
+    }
+
+    // Only the first arc if it has at least 3 hits, all the hits otherwise
+    if (wrap < N && wrap >= 3) {
+      ordered.resize(wrap);
+    }
+  }
+
+  return ordered;
+}
+
+/**
+ * @brief Order hits by their distance in z from the start of the trajectory.
+ *
+ * The hits are sorted by |z - zVertex| (stable sort, so hits at the same distance keep the input
+ * order). zVertex is the z of the reference point for prompt tracks. For displaced tracks (the
+ * hit closest to the origin lies outside RadiusForDisplacedTracking, if > 0) it is the z end of
+ * the track with the larger local radius of curvature, computed from the 5 hits (at most half of
+ * the hits) at each end in z: a track losing energy starts where it curls less.
+ *
+ * This is the z ordering of the first-arc selection of the fitter, without the choice between
+ * it and the input order and without the cut to the first arc.
+ *
+ * @param hitIndices indices of the hits of m_edm4hepTrack to order.
+ * @param RadiusForDisplacedTracking radius [cm] of the prompt region; <= 0 treats every track as
+ *        prompt.
+ * @param KeepFirstArc if true, the order is cut to the first arc: it stops at the first full
+ *        turn of psi, the angle around the circle fitted to the given hits accumulated along the
+ *        order, or where phi_local = |psi| restarts near 0 (sawtooth) before a full turn; the cut
+ *        is applied only if it keeps at least 3 hits, and only if the order is geometrically
+ *        ordered (mean |dphi| between consecutive hits at most 0.5 rad).
+ * @return the same indices ordered by |z - zVertex|.
+ */
+std::vector<std::size_t> GenfitTrack::OrderHitsByZ(const std::vector<std::size_t>& hitIndices,
+                                                   double RadiusForDisplacedTracking, bool KeepFirstArc) const {
+
+  const auto hits = m_edm4hepTrack.getTrackerHits();
+  const std::size_t N = hitIndices.size();
+  if (N < 3) {
+    return hitIndices;
+  }
+
+  std::vector<Point2D_xy> points_xy;
+  std::vector<double> z_val;
+  points_xy.reserve(N);
+  z_val.reserve(N);
+  for (const std::size_t idx : hitIndices) {
+    const auto pos = hits[idx].getPosition();
+    points_xy.emplace_back(pos.x, pos.y);
+    z_val.push_back(pos.z);
+  }
+
+  // Start of the trajectory along z [mm]: the reference point for prompt tracks, the z end with
+  // the larger local radius of curvature for displaced ones
+  double zVertex = m_vpReferencePoint.Z() / dd4hep::mm;
+
+  if (RadiusForDisplacedTracking > 0.) {
+    std::size_t closest = 0;
+    double dMin = std::numeric_limits<double>::max();
+    for (std::size_t k = 0; k < N; ++k) {
+      const double d = std::hypot(points_xy[k].x, points_xy[k].y, z_val[k]);
+      if (d < dMin) {
+        dMin = d;
+        closest = k;
+      }
+    }
+
+    if (dMin * dd4hep::mm > RadiusForDisplacedTracking) {
+      std::vector<std::size_t> zSorted(N);
+      std::iota(zSorted.begin(), zSorted.end(), std::size_t{0});
+      std::ranges::stable_sort(zSorted, [&z_val](std::size_t a, std::size_t b) { return z_val[a] < z_val[b]; });
+
+      // Local radius of curvature at the two z ends, from the first/last hits along z
+      const std::size_t K = std::min<std::size_t>(5, N / 2);
+      double rhoLow = 0.;
+      double rhoHigh = 0.;
+      if (K >= 3) {
+        std::vector<Point2D_xy> ptsLow;
+        std::vector<Point2D_xy> ptsHigh;
+        ptsLow.reserve(K);
+        ptsHigh.reserve(K);
+        for (std::size_t k = 0; k < K; ++k) {
+          ptsLow.emplace_back(points_xy[zSorted[k]]);
+          ptsHigh.emplace_back(points_xy[zSorted[N - 1 - k]]);
+        }
+        rhoLow = FastCircleFit(ptsLow).rho();
+        rhoHigh = FastCircleFit(ptsHigh).rho();
+      }
+
+      // The start is the end with the larger radius of curvature
+      zVertex = (rhoLow >= rhoHigh) ? z_val[zSorted[0]] : z_val[zSorted[N - 1]];
+    }
+    (void)closest;
+  }
+
+  std::vector<std::size_t> zOrder(N);
+  std::iota(zOrder.begin(), zOrder.end(), std::size_t{0});
+  std::ranges::stable_sort(zOrder, [&z_val, &zVertex](std::size_t a, std::size_t b) {
+    return std::abs(z_val[a] - zVertex) < std::abs(z_val[b] - zVertex);
+  });
+
+  std::vector<std::size_t> ordered;
+  ordered.reserve(N);
+  for (const std::size_t k : zOrder) {
+    ordered.push_back(hitIndices[k]);
+  }
+  // First arc: up to the first full turn of the unwrapped angle psi, or to the sawtooth restart
+  // of phi_local = |psi| near 0 before a full turn is accumulated
+  if (KeepFirstArc) {
+    // Circle fitted to the xy positions of the given hits, for the angle around its center
+    const FastCircleFit arcCircle(points_xy);
+    const double x0 = arcCircle.x0();
+    const double y0 = arcCircle.y0();
+
+    // Gate: no cut if the order is not geometrically ordered (mean |dphi| between consecutive
+    // hits above 0.5 rad), since the sawtooth would then be meaningless
+    double sumStep = 0.;
+    for (std::size_t k = 1; k < N; ++k) {
+      const auto before = hits[ordered[k - 1]].getPosition();
+      const auto after = hits[ordered[k]].getPosition();
+      double dphi = std::atan2(after.y - y0, after.x - x0) - std::atan2(before.y - y0, before.x - x0);
+      dphi -= 2. * std::numbers::pi * std::round(dphi / (2. * std::numbers::pi)); // wrap to (-pi, pi]
+      sumStep += std::abs(dphi);
+    }
+    const bool geometricallyOrdered = sumStep / static_cast<double>(N - 1) <= 0.5;
+
+    std::size_t wrap = N;
+    double psi = 0., peak = 0.;
+    auto previous = hits[ordered[0]].getPosition();
+    for (std::size_t k = 1; geometricallyOrdered && k < N; ++k) {
+      const auto current = hits[ordered[k]].getPosition();
+      double dphi = std::atan2(current.y - y0, current.x - x0) - std::atan2(previous.y - y0, previous.x - x0);
+      dphi -= 2. * std::numbers::pi * std::round(dphi / (2. * std::numbers::pi)); // wrap to (-pi, pi]
+      psi += dphi;
+      previous = current;
+
+      if (std::abs(psi) >= 2. * std::numbers::pi) {
+        wrap = k;
+        break;
+      }
+
+      const double phiLocal = std::abs(psi); // |psi| < 2*pi here
+      if (k > 1 && peak - phiLocal > std::numbers::pi && phiLocal < std::numbers::pi / 2.) {
+        wrap = k;
+        break;
+      }
+      peak = std::max(peak, phiLocal);
+    }
+
+    // Only the first arc if it has at least 3 hits, all the hits otherwise
+    if (wrap < N && wrap >= 3) {
+      ordered.resize(wrap);
+    }
+  }
+
+  return ordered;
+}
+
+/**
+ * @brief Order hits by phi_local, the angle around the xy circle center measured from the anchor.
+ *
+ * A circle is fitted to the xy positions of the given hits. The anchor, i.e. the start of the
+ * trajectory, is the hit closest to the reference point (3D distance). For each rotation sense
+ * dir = +-1, phi_local = ((phi - phi_anchor) * dir) mod 2*pi, in [0, 2*pi), where phi is the angle
+ * around the circle center; the hits are sorted by increasing phi_local (stable sort, the anchor
+ * first). The sense kept is the one along which the radius from the circle center decreases
+ * (mean radius of the last third of the sequence minus that of the first third, the smaller
+ * wins), as for a track spiraling inward by energy loss.
+ *
+ * This is the ordering of the phi-local first-arc selection of the fitter without the
+ * selection: phi_local is modulo 2*pi, so the hits of all the turns are interleaved by angle,
+ * and the sense is chosen on the full sequence instead of on the first-arc chain.
+ *
+ * The reference point is the origin, or, for a displaced track (the hit closest to the origin lies
+ * outside RadiusForDisplacedTracking, if > 0), that closest hit.
+ *
+ * @param hitIndices indices of the hits of m_edm4hepTrack to order.
+ * @param RadiusForDisplacedTracking radius [cm] of the prompt region; <= 0 treats every track as
+ *        prompt (reference point at the origin).
+ * @param KeepFirstArc if true, the order is cut to the first arc: it stops at the first full
+ *        turn of psi, the angle around the circle fitted to the given hits accumulated along the
+ *        order, or where phi_local = |psi| restarts near 0 (sawtooth) before a full turn; the cut
+ *        is applied only if it keeps at least 3 hits, and only if the order is geometrically
+ *        ordered (mean |dphi| between consecutive hits at most 0.5 rad).
+ * @return the same indices ordered by increasing phi_local.
+ */
+std::vector<std::size_t> GenfitTrack::OrderHitsByPhiLocal(const std::vector<std::size_t>& hitIndices,
+                                                          double RadiusForDisplacedTracking, bool KeepFirstArc) const {
+
+  const auto hits = m_edm4hepTrack.getTrackerHits();
+  const std::size_t N = hitIndices.size();
+  if (N < 3) {
+    return hitIndices;
+  }
+
+  // Reference point [mm]: the origin, or for a displaced track (the hit closest to the origin lies
+  // outside RadiusForDisplacedTracking, if > 0) that closest hit
+  double refX = 0., refY = 0., refZ = 0.;
+  double closestDist2 = std::numeric_limits<double>::max();
+  std::size_t closestHit = 0;
+  for (std::size_t k = 0; k < N; ++k) {
+    const auto p = hits[hitIndices[k]].getPosition();
+    const double d2 = p.x * p.x + p.y * p.y + p.z * p.z;
+    if (d2 < closestDist2) {
+      closestDist2 = d2;
+      closestHit = k;
+    }
+  }
+  if (RadiusForDisplacedTracking > 0. && std::sqrt(closestDist2) * dd4hep::mm > RadiusForDisplacedTracking) {
+    const auto p = hits[hitIndices[closestHit]].getPosition();
+    refX = p.x;
+    refY = p.y;
+    refZ = p.z;
+  }
+
+  std::vector<Point2D_xy> points_xy;
+  points_xy.reserve(N);
+  for (const std::size_t idx : hitIndices) {
+    const auto pos = hits[idx].getPosition();
+    points_xy.emplace_back(pos.x, pos.y);
+  }
+
+  const FastCircleFit circle(points_xy);
+  const double x0 = circle.x0();
+  const double y0 = circle.y0();
+
+  // Anchor: the start of the trajectory, i.e. the hit closest to the reference point
+  std::size_t anchor = 0;
+  double bestDist2 = std::numeric_limits<double>::max();
+  for (std::size_t k = 0; k < N; ++k) {
+    const auto p = hits[hitIndices[k]].getPosition();
+    const double dx = p.x - refX;
+    const double dy = p.y - refY;
+    const double dz = p.z - refZ;
+    const double d2 = dx * dx + dy * dy + dz * dz;
+    if (d2 < bestDist2) {
+      bestDist2 = d2;
+      anchor = k;
+    }
+  }
+
+  std::vector<double> phi(N), radial(N);
+  for (std::size_t k = 0; k < N; ++k) {
+    phi[k] = std::atan2(points_xy[k].y - y0, points_xy[k].x - x0);
+    radial[k] = std::hypot(points_xy[k].x - x0, points_xy[k].y - y0);
+  }
+
+  std::vector<std::size_t> bestOrder;
+  double bestTrend = 0.;
+
+  for (const double dir : {1., -1.}) {
+    std::vector<double> u(N);
+    for (std::size_t k = 0; k < N; ++k) {
+      double d = (phi[k] - phi[anchor]) * dir;
+      d -= 2. * std::numbers::pi * std::floor(d / (2. * std::numbers::pi));
+      u[k] = d;
+    }
+    u[anchor] = 0.; // the anchor first, also against rounding
+
+    std::vector<std::size_t> order(N);
+    std::iota(order.begin(), order.end(), std::size_t{0});
+    std::ranges::stable_sort(order, [&u](std::size_t a, std::size_t b) { return u[a] < u[b]; });
+
+    // Radial trend: mean radius of the last third minus the first third, negative along the
+    // direction of travel of a track that spirals inward
+    const std::size_t third = std::max<std::size_t>(1, N / 3);
+    double sumFirst = 0., sumLast = 0.;
+    for (std::size_t k = 0; k < third; ++k) {
+      sumFirst += radial[order[k]];
+      sumLast += radial[order[N - 1 - k]];
+    }
+    const double trend = (sumLast - sumFirst) / third;
+    if (bestOrder.empty() || trend < bestTrend) {
+      bestOrder = std::move(order);
+      bestTrend = trend;
+    }
+  }
+
+  std::vector<std::size_t> ordered;
+  ordered.reserve(N);
+  for (const std::size_t k : bestOrder) {
+    ordered.push_back(hitIndices[k]);
+  }
+  // First arc: up to the first full turn of the unwrapped angle psi, or to the sawtooth restart
+  // of phi_local = |psi| near 0 before a full turn is accumulated
+  if (KeepFirstArc) {
+    // Gate: no cut if the order is not geometrically ordered (mean |dphi| between consecutive
+    // hits above 0.5 rad), since the sawtooth would then be meaningless
+    double sumStep = 0.;
+    for (std::size_t k = 1; k < N; ++k) {
+      const auto before = hits[ordered[k - 1]].getPosition();
+      const auto after = hits[ordered[k]].getPosition();
+      double dphi = std::atan2(after.y - y0, after.x - x0) - std::atan2(before.y - y0, before.x - x0);
+      dphi -= 2. * std::numbers::pi * std::round(dphi / (2. * std::numbers::pi)); // wrap to (-pi, pi]
+      sumStep += std::abs(dphi);
+    }
+    const bool geometricallyOrdered = sumStep / static_cast<double>(N - 1) <= 0.5;
+
+    std::size_t wrap = N;
+    double psi = 0., peak = 0.;
+    auto previous = hits[ordered[0]].getPosition();
+    for (std::size_t k = 1; geometricallyOrdered && k < N; ++k) {
+      const auto current = hits[ordered[k]].getPosition();
+      double dphi = std::atan2(current.y - y0, current.x - x0) - std::atan2(previous.y - y0, previous.x - x0);
+      dphi -= 2. * std::numbers::pi * std::round(dphi / (2. * std::numbers::pi)); // wrap to (-pi, pi]
+      psi += dphi;
+      previous = current;
+
+      if (std::abs(psi) >= 2. * std::numbers::pi) {
+        wrap = k;
+        break;
+      }
+
+      const double phiLocal = std::abs(psi); // |psi| < 2*pi here
+      if (k > 1 && peak - phiLocal > std::numbers::pi && phiLocal < std::numbers::pi / 2.) {
+        wrap = k;
+        break;
+      }
+      peak = std::max(peak, phiLocal);
+    }
+
+    // Only the first arc if it has at least 3 hits, all the hits otherwise
+    if (wrap < N && wrap >= 3) {
+      ordered.resize(wrap);
+    }
+  }
+
+  return ordered;
+}
+
+/**
+ * @brief Order hits along the longest monotone phi_local chain from the anchor (z-phi chain).
+ *
+ * Port of the z-phi first-arc selection of the reference fitter (SelectFirstArcHits and
+ * FirstArcPhiChain, k4RecTracker 885f198); despite the name, z is not used. A circle is fitted to
+ * the xy positions of the given hits. The anchor, i.e. the start of the trajectory, is the hit
+ * closest to the reference point (3D distance). For each rotation sense dir = +-1:
+ *   - phi_local = ((phi - phi_anchor) * dir) mod 2*pi, in [0, 2*pi), where phi is the angle
+ *     around the circle center, and r is the distance from the circle center;
+ *   - the chain is the longest sequence rooted at the anchor with increasing phi_local, steps of
+ *     at most MaxPhiStep and |delta r| of at most RadialTolerance between consecutive hits (the
+ *     turns of a spiraling track differ in radius by the energy loss per turn, so the radial
+ *     continuity keeps the hits of the other turns out). Since phi_local < 2*pi, the chain spans
+ *     at most one turn.
+ * The sense kept is the one whose chain has the smaller radial trend (mean radius of the last
+ * third of the chain minus that of the first third), as for a track spiraling inward by energy
+ * loss.
+ *
+ * The reference point is the origin, or, for a displaced track (the hit closest to the origin lies
+ * outside RadiusForDisplacedTracking, if > 0), that closest hit.
+ *
+ * @param hitIndices indices of the hits of m_edm4hepTrack to order.
+ * @param RadiusForDisplacedTracking radius [cm] of the prompt region; <= 0 treats every track as
+ *        prompt (reference point at the origin).
+ * @param KeepFirstArc if true, only the hits of the chain are returned, in chain order; if the
+ *        chain has fewer than 3 hits, all the hits are returned as for KeepFirstArc = false.
+ * @param MaxPhiStep maximum phi_local step [rad] between consecutive hits of the chain.
+ * @param RadialTolerance maximum |delta r| [mm] between consecutive hits of the chain.
+ * @return the chain (KeepFirstArc), or all the given indices ordered by increasing phi_local in
+ *         the sense of the chain.
+ */
+std::vector<std::size_t> GenfitTrack::OrderHitsByZPhiLocal(const std::vector<std::size_t>& hitIndices,
+                                                           double RadiusForDisplacedTracking, bool KeepFirstArc,
+                                                           double MaxPhiStep, double RadialTolerance) const {
+
+  const auto hits = m_edm4hepTrack.getTrackerHits();
+  const std::size_t N = hitIndices.size();
+  if (N < 3) {
+    return hitIndices;
+  }
+
+  // Reference point [mm]: the origin, or for a displaced track (the hit closest to the origin lies
+  // outside RadiusForDisplacedTracking, if > 0) that closest hit
+  double refX = 0., refY = 0., refZ = 0.;
+  double closestDist2 = std::numeric_limits<double>::max();
+  std::size_t closestHit = 0;
+  for (std::size_t k = 0; k < N; ++k) {
+    const auto p = hits[hitIndices[k]].getPosition();
+    const double d2 = p.x * p.x + p.y * p.y + p.z * p.z;
+    if (d2 < closestDist2) {
+      closestDist2 = d2;
+      closestHit = k;
+    }
+  }
+  if (RadiusForDisplacedTracking > 0. && std::sqrt(closestDist2) * dd4hep::mm > RadiusForDisplacedTracking) {
+    const auto p = hits[hitIndices[closestHit]].getPosition();
+    refX = p.x;
+    refY = p.y;
+    refZ = p.z;
+  }
+
+  std::vector<Point2D_xy> points_xy;
+  points_xy.reserve(N);
+  for (const std::size_t idx : hitIndices) {
+    const auto pos = hits[idx].getPosition();
+    points_xy.emplace_back(pos.x, pos.y);
+  }
+
+  const FastCircleFit circle(points_xy);
+  const double x0 = circle.x0();
+  const double y0 = circle.y0();
+
+  // Anchor: the start of the trajectory, i.e. the hit closest to the reference point
+  std::size_t anchor = 0;
+  double bestDist2 = std::numeric_limits<double>::max();
+  for (std::size_t k = 0; k < N; ++k) {
+    const auto p = hits[hitIndices[k]].getPosition();
+    const double dx = p.x - refX;
+    const double dy = p.y - refY;
+    const double dz = p.z - refZ;
+    const double d2 = dx * dx + dy * dy + dz * dz;
+    if (d2 < bestDist2) {
+      bestDist2 = d2;
+      anchor = k;
+    }
+  }
+
+  std::vector<double> phi(N), radial(N);
+  for (std::size_t k = 0; k < N; ++k) {
+    phi[k] = std::atan2(points_xy[k].y - y0, points_xy[k].x - x0);
+    radial[k] = std::hypot(points_xy[k].x - x0, points_xy[k].y - y0);
+  }
+
+  std::vector<std::size_t> bestChain;
+  std::vector<std::size_t> bestOrder;
+  double bestTrend = 0.;
+
+  for (const double dir : {1., -1.}) {
+    std::vector<double> u(N);
+    for (std::size_t k = 0; k < N; ++k) {
+      double d = (phi[k] - phi[anchor]) * dir;
+      d -= 2. * std::numbers::pi * std::floor(d / (2. * std::numbers::pi));
+      u[k] = d;
+    }
+    u[anchor] = 0.; // the anchor first, also against rounding
+
+    std::vector<std::size_t> order(N);
+    std::iota(order.begin(), order.end(), std::size_t{0});
+    std::ranges::stable_sort(order, [&u](std::size_t a, std::size_t b) { return u[a] < u[b]; });
+
+    // Longest chain rooted at the anchor with increasing u, bounded step and radial continuity
+    // (longest increasing subsequence with a step constraint, on the u-sorted hits)
+    std::vector<int> length(N, 0);
+    std::vector<std::size_t> prev(N, N);
+    length[anchor] = 1;
+    for (std::size_t a = 0; a < N; ++a) {
+      const std::size_t i = order[a];
+      if (length[i] == 0) {
+        continue;
+      }
+      for (std::size_t b = a + 1; b < N; ++b) {
+        const std::size_t j = order[b];
+        if (u[j] - u[i] > MaxPhiStep) {
+          break; // u is sorted: no later hit can be closer
+        }
+        if (std::abs(radial[j] - radial[i]) > RadialTolerance) {
+          continue;
+        }
+        if (length[j] < length[i] + 1) {
+          length[j] = length[i] + 1;
+          prev[j] = i;
+        }
+      }
+    }
+
+    std::size_t end = anchor;
+    for (std::size_t k = 0; k < N; ++k) {
+      if (length[k] > length[end]) {
+        end = k;
+      }
+    }
+    std::vector<std::size_t> chain;
+    for (std::size_t k = end; k != N; k = prev[k]) {
+      chain.push_back(k);
+    }
+    std::ranges::reverse(chain);
+
+    // Radial trend: mean radius of the last third minus the first third of the chain, negative
+    // along the direction of travel of a track that spirals inward
+    const std::size_t n = chain.size();
+    const std::size_t third = std::max<std::size_t>(1, n / 3);
+    double sumFirst = 0., sumLast = 0.;
+    for (std::size_t k = 0; k < third; ++k) {
+      sumFirst += radial[chain[k]];
+      sumLast += radial[chain[n - 1 - k]];
+    }
+    const double trend = (sumLast - sumFirst) / third;
+    if (bestChain.empty() || trend < bestTrend) {
+      bestChain = std::move(chain);
+      bestOrder = std::move(order);
+      bestTrend = trend;
+    }
+  }
+
+  // First arc: the chain, if it has at least 3 hits; all the hits ordered by phi_local otherwise
+  const std::vector<std::size_t>& kept = (KeepFirstArc && bestChain.size() >= 3) ? bestChain : bestOrder;
+  std::vector<std::size_t> ordered;
+  ordered.reserve(kept.size());
+  for (const std::size_t k : kept) {
+    ordered.push_back(hitIndices[k]);
+  }
+
+  return ordered;
+}
+
+/**
+ * @brief Select the inliers of the dominant circle in the xy plane (RANSAC), ordered along it.
+ *
+ * Recovery selection for impure hit lists (e.g. two particles merged into one track, or turns
+ * of a looper that are not separated): the circle fitted to all the hits lands between the
+ * particles or turns, while the dominant circle follows one turn of one particle. The candidate
+ * circles are the circumcircles of 80 deterministic hit triplets (i, i + n/3, i + 2n/3 in the
+ * given order); the one with the most hits within max(toleranceMm, 1% of its radius) wins.
+ * The inliers are ordered by their angle around its centre, starting after the largest angular
+ * gap (the seam of the turn), so that consecutive hits stay neighbours. Same selection as
+ * RestrictToCircleInliers of the reference fitter (k4RecTracker 885f198).
+ *
+ * @param hitIndices indices of the hits of m_edm4hepTrack to select from.
+ * @param toleranceMm minimum distance [mm] from the circle for a hit to count as an inlier.
+ * @return the indices of the inliers, ordered along the circle; empty if fewer than 8 hits are
+ *         given or fewer than 8 inliers are found.
+ */
+std::vector<std::size_t> GenfitTrack::SelectCircleInliers(const std::vector<std::size_t>& hitIndices,
+                                                          double toleranceMm) const {
+
+  const auto hits = m_edm4hepTrack.getTrackerHits();
+  const std::size_t n = hitIndices.size();
+  if (n < 8) {
+    return {};
+  }
+
+  std::vector<Point2D_xy> pts;
+  pts.reserve(n);
+  for (const std::size_t idx : hitIndices) {
+    const auto p = hits[idx].getPosition();
+    pts.emplace_back(p.x, p.y);
+  }
+
+  // RANSAC: circumcircles of deterministic hit triplets, keep the largest inlier set
+  std::size_t bestCount = 0;
+  double bestX = 0., bestY = 0.;
+  std::vector<std::size_t> bestInliers;
+
+  for (std::size_t k = 0; k < 80; ++k) {
+    const std::size_t a = (k * 13) % n;
+    const std::size_t b = (a + n / 3) % n;
+    const std::size_t c = (b + n / 3) % n;
+    const Point2D_xy& p1 = pts[a];
+    const Point2D_xy& p2 = pts[b];
+    const Point2D_xy& p3 = pts[c];
+
+    const double det = 2. * (p1.x * (p2.y - p3.y) + p2.x * (p3.y - p1.y) + p3.x * (p1.y - p2.y));
+    if (std::abs(det) < 1e-9) {
+      continue;
+    }
+    const double s1 = p1.x * p1.x + p1.y * p1.y;
+    const double s2 = p2.x * p2.x + p2.y * p2.y;
+    const double s3 = p3.x * p3.x + p3.y * p3.y;
+    const double cx = (s1 * (p2.y - p3.y) + s2 * (p3.y - p1.y) + s3 * (p1.y - p2.y)) / det;
+    const double cy = (s1 * (p3.x - p2.x) + s2 * (p1.x - p3.x) + s3 * (p2.x - p1.x)) / det;
+    const double rho = std::hypot(p1.x - cx, p1.y - cy);
+    if (!(rho > 0.) || rho > 1e6) {
+      continue;
+    }
+
+    const double tol = std::max(toleranceMm, 0.01 * rho);
+    std::vector<std::size_t> inliers;
+    inliers.reserve(n);
+    for (std::size_t i = 0; i < n; ++i) {
+      if (std::abs(std::hypot(pts[i].x - cx, pts[i].y - cy) - rho) <= tol) {
+        inliers.push_back(i);
+      }
+    }
+    if (inliers.size() > bestCount) {
+      bestCount = inliers.size();
+      bestX = cx;
+      bestY = cy;
+      bestInliers = std::move(inliers);
+    }
+  }
+
+  if (bestCount < 8) {
+    return {};
+  }
+
+  // Order the inliers by their angle around the dominant circle, sequence starting after the
+  // largest angular gap (the seam of the turn) so that consecutive hits stay neighbours
+  std::vector<std::pair<double, std::size_t>> angleIndex;
+  angleIndex.reserve(bestCount);
+  for (const std::size_t i : bestInliers) {
+    angleIndex.emplace_back(std::atan2(pts[i].y - bestY, pts[i].x - bestX), i);
+  }
+  std::ranges::sort(angleIndex);
+
+  std::size_t seam = 0;
+  double gapMax = -1.;
+  for (std::size_t k = 0; k < angleIndex.size(); ++k) {
+    const double gap = (k + 1 < angleIndex.size()) ? angleIndex[k + 1].first - angleIndex[k].first
+                                                   : angleIndex[0].first + 2. * std::numbers::pi - angleIndex[k].first;
+    if (gap > gapMax) {
+      gapMax = gap;
+      seam = k;
+    }
+  }
+
+  std::vector<std::size_t> ordered;
+  ordered.reserve(bestCount);
+  for (std::size_t k = 0; k < angleIndex.size(); ++k) {
+    ordered.push_back(hitIndices[angleIndex[(seam + 1 + k) % angleIndex.size()].second]);
+  }
+  return ordered;
 }
 
 /**
@@ -621,7 +1631,7 @@ TMatrixDSym GenfitTrack::ComputeInitialCovarianceMatrix(double Bz, int Charge, s
  * The method estimates a first approximation of the particle trajectory
  * starting from a collection of tracker hits. It reconstructs the transverse
  * motion via a circular fit in the XY plane and the longitudinal motion
- * via a linear fit in the R–Z plane.
+ * via a linear fit in the s–Z plane (s = arc length along the circle).
  *
  * The procedure is as follows:
  *
@@ -630,7 +1640,9 @@ TMatrixDSym GenfitTrack::ComputeInitialCovarianceMatrix(double Bz, int Charge, s
  * - Projects the hits onto the XY plane and performs a circular fit:
  *     - Uses FastCircleFit to determine the best-fit circle.
  *     - Computes the point of closest approach (PCA) to a reference point.
- *     - Evaluates the tangent direction at the PCA.
+ *     - Determines the direction of motion from the sign of the net angle turned
+ *       around the circle center along the ordered hits (counterclockwise if positive),
+ *       and takes the tangent at the PCA in that direction.
  *
  * - Estimates the transverse momentum (pT):
  *     - Uses the relation:
@@ -640,10 +1652,14 @@ TMatrixDSym GenfitTrack::ComputeInitialCovarianceMatrix(double Bz, int Charge, s
  *       from the tangent direction.
  *
  * - Reconstructs the longitudinal momentum (pZ):
- *     - Converts each hit into (R, z), where R is the radial distance
- *       from the reference point.
+ *     - Converts each hit into (s, z), where s is the signed arc length in the
+ *       XY plane from the PCA to the hit along the direction of motion: the angle
+ *       around the circle center accumulated along the ordered hits, times rho.
+ *       s keeps growing over several turns of a looper, so the helix is a line in
+ *       (s, z) (a fit against the radial distance R would fold at every turn).
+ *       The hits must therefore be ordered along the trajectory.
  *     - Performs a linear regression:
- *           z = a * R + b
+ *           z = a * s + b
  *     - Computes:
  *           pZ = a * pT
  *     - Handles degenerate cases (small denominator) by setting pZ = 0.
@@ -677,50 +1693,75 @@ GenfitTrack::HelperInitialization GenfitTrack::ComputeInitialParameters(double B
     throw std::runtime_error("Not enough hits to compute initial parameters");
   }
 
-  // XY + RZ projection
+  // XY projection for the circle fit, z for the linear fit
   std::vector<Point2D_xy> points_xy;
   points_xy.reserve(N);
-
-  double sumR = 0.0, sumZ = 0.0, sumRZ = 0.0, sumR2 = 0.0;
+  std::vector<double> points_z;
+  points_z.reserve(N);
 
   for (const auto& hit : hits) {
-
     const auto p = hit.getPosition();
-
-    // XY for circle fit
     points_xy.emplace_back(p.x, p.y);
-
-    // RZ for linear fit
-    const double dx = p.x - referencePoint_xy.x;
-    const double dy = p.y - referencePoint_xy.y;
-    const double R = std::sqrt(dx * dx + dy * dy);
-    const double Z = p.z;
-
-    sumR += R;
-    sumZ += Z;
-    sumRZ += R * Z;
-    sumR2 += R * R;
+    points_z.push_back(p.z);
   }
 
   // Circle fit (XY)
   FastCircleFit circle(points_xy);
 
   Point2D_xy closestPoint = circle.closestPointTo(referencePoint_xy);
-  Point2D_xy tangent_xy = circle.tangentAtPCA(closestPoint, points_xy[1]);
+
+  // Direction of motion along the circle: the sign of the net angle turned around the circle
+  // center along the ordered hits. Taking it from the whole sequence, and not from the first
+  // two hits only, makes it robust against a misplaced hit at the start of the sequence.
+  double turnedAngle = 0.;
+  for (std::size_t i = 1; i < N; ++i) {
+    const double ax = points_xy[i - 1].x - circle.x0(), ay = points_xy[i - 1].y - circle.y0();
+    const double bx = points_xy[i].x - circle.x0(), by = points_xy[i].y - circle.y0();
+    turnedAngle += std::atan2(ax * by - ay * bx, ax * bx + ay * by);
+  }
+  const double radialX = closestPoint.x - circle.x0(), radialY = closestPoint.y - circle.y0();
+  const double radialNorm = std::sqrt(radialY * radialY + radialX * radialX);
+  Point2D_xy tangent_xy{0., 0.};
+  if (radialNorm > 0.) {
+    // counterclockwise motion for a positive turned angle
+    tangent_xy = (turnedAngle > 0.) ? Point2D_xy{-radialY / radialNorm, radialX / radialNorm}
+                                    : Point2D_xy{radialY / radialNorm, -radialX / radialNorm};
+  }
 
   double rho = circle.rho();
   double init_pT = std::abs(rho * 0.3 * Bz) / 1000.0; // 1000 is used to convert from m to mm
   TVector3 init_mom(tangent_xy.x * init_pT, tangent_xy.y * init_pT, 0.0);
 
-  //  Z fit (linear R-Z)
-  double denominator = N * sumR2 - sumR * sumR;
+  //  Z fit (linear s-Z): s is the signed arc length from the PCA to each hit along the direction
+  // of motion, so that b is the z at the PCA and a = dz/ds = pZ / pT
+  const double motionSign = (turnedAngle > 0.) ? 1. : -1.;
+  double sumS = 0.0, sumZ = 0.0, sumSZ = 0.0, sumS2 = 0.0;
+  double angleFromPCA = 0.;
+  double previousX = radialX, previousY = radialY;
+  for (std::size_t i = 0; i < N; ++i) {
+    const double currentX = points_xy[i].x - circle.x0(), currentY = points_xy[i].y - circle.y0();
+    angleFromPCA +=
+        std::atan2(previousX * currentY - previousY * currentX, previousX * currentX + previousY * currentY);
+    previousX = currentX;
+    previousY = currentY;
+
+    const double S = motionSign * angleFromPCA * std::abs(rho);
+    const double Z = points_z[i];
+
+    sumS += S;
+    sumZ += Z;
+    sumSZ += S * Z;
+    sumS2 += S * S;
+  }
+
+  double denominator = N * sumS2 - sumS * sumS;
 
   double a = 0.0;
   double b = 0.0;
 
-  if (std::abs(denominator) > 1e-12 * (N * sumR2)) {
-    a = (N * sumRZ - sumR * sumZ) / denominator;
-    b = (sumZ - a * sumR) / N;
+  if (std::abs(denominator) > 1e-12 * (N * sumS2)) {
+    a = (N * sumSZ - sumS * sumZ) / denominator;
+    b = (sumZ - a * sumS) / N;
   } else {
     a = 0.0;
     b = sumZ / N;
@@ -1213,6 +2254,481 @@ bool GenfitTrack::Fit(edm4hep::TrackerHitPlaneCollection& fittedHits, std::strin
 
     return false;
   }
+}
+
+/**
+ * @brief Fit the track with a fallback chain of hit selections (copy of Fit).
+ *
+ * The attempts are tried in this order and the first accepted fit is kept:
+ *   0. z-based first arc: OrderHitsByZ, cut to the first arc;
+ *   1. trajectory-based first arc: OrderHitsByTrajectory, cut to the first arc;
+ *   2. phi-based first arc: OrderHitsByPhiLocal, cut to the first arc;
+ *   3. z-phi chain: OrderHitsByZPhiLocal, cut to the first arc (the chain);
+ *   4. dominant-circle inliers: SelectCircleInliers (3 mm) of the z-based first arc of 0;
+ *   5. silicon only: the TrackerHitPlane hits, ordered by OrderByNeighbouringDistance;
+ *   6. z-based first arc (as 0) without the GENFIT material effects.
+ *
+ * Each attempt starts from all the hits of the input track. The hits it selects replace the
+ * hits of m_edm4hepTrack, the seed is recomputed on them by InitializeTrack() (LimitHits off,
+ * IP reference point reset to its value on entry), the genfit::Track is rebuilt by
+ * CreateGenFitTrack() and fitted as in Fit(). An attempt is skipped if it selects fewer than 3
+ * hits, if its seed cannot be computed, or if it repeats the hits (and material setting) of an
+ * attempt already run (the fit is deterministic, so it would fail again).
+ *
+ * A fit is accepted if it converges with chi2 > 0, ndf > 0 and chi2/ndf <= MaxChi2Ndf (no cut if
+ * MaxChi2Ndf <= 0), and if the track states at the IP, first hit and last hit can be built. The
+ * fitted hits and the track states are committed only for the accepted fit, so the rejected
+ * attempts leave nothing in fittedHits. The output tracks carry the chi2, ndf and track states
+ * of the accepted fit:
+ *   - m_edm4hepTrack (GetTrack_edm4hep()): all the hits of the input track, also those not used
+ *     by the fit (e.g. the later turns of a looper, or the drift chamber hits of a silicon-only fit);
+ *   - m_trackWithFit (GetTrackWithFit_edm4hep()): only the filtered hits of the fit.
+ *
+ * @param fittedHits Output collection of fitted tracker hits after filtering (DAF and FilterHits only).
+ * @param particle_hypotesis PDG code hypothesis passed to CreateGenFitTrack().
+ * @param FitterType "DAF", "KALMAN" or "KALMAN_REF" (see Fit()).
+ * @param debug_lvl  0 or >= 3 = silent; 2 = attempts, fit results and failures; 1 = level 2 + fitter output.
+ * @param Beta_init  Initial annealing parameter (DAF only).
+ * @param Beta_final Final annealing parameter (DAF only).
+ * @param Beta_steps Number of annealing steps (DAF only).
+ * @param FilterHits If true and DAF is used, keep only the hits with a weight > 1e-5.
+ * @param MaxChi2Ndf Maximum chi2/ndf of an accepted fit (no cut if <= 0).
+ * @param RadiusForDisplacedTracking radius [cm] of the prompt region, used by the orderings and
+ *        by InitializeTrack() (see InitializeTrack()).
+ * @param UseFirstHitAsReference, InitializationType, TrackStateLocation, Init_position,
+ *        Init_momentum, sigma_d0, sigma_phi, omega_factor, z0_factor, sigma_tanLambda
+ *        seed configuration, passed to InitializeTrack() (see InitializeTrack()).
+ *
+ * @return true if one of the attempts was accepted, false otherwise (chi2 = ndf = -1).
+ */
+bool GenfitTrack::FitFallBack(edm4hep::TrackerHitPlaneCollection& fittedHits, int particle_hypotesis,
+                              std::string FitterType, int debug_lvl, std::optional<double> Beta_init,
+                              std::optional<double> Beta_final, std::optional<int> Beta_steps,
+                              std::optional<bool> FilterHits, double MaxChi2Ndf, double RadiusForDisplacedTracking,
+                              bool UseFirstHitAsReference, int InitializationType,
+                              std::optional<int> TrackStateLocation, std::optional<TVector3> Init_position,
+                              std::optional<TVector3> Init_momentum, std::optional<double> sigma_d0,
+                              std::optional<double> sigma_phi, std::optional<double> omega_factor,
+                              std::optional<double> z0_factor, std::optional<double> sigma_tanLambda) {
+
+  const bool showFitDiagnostics = (debug_lvl == 1 || debug_lvl == 2);
+  const bool showFitterDiagnostics = (debug_lvl == 1);
+
+  // All the hits of the input track: the orderings take indices into the hits of m_edm4hepTrack
+  edm4hep::MutableTrack allHitsTrack;
+  for (const auto& hit : m_originalTrack.getTrackerHits()) {
+    allHitsTrack.addToTrackerHits(hit);
+  }
+  const std::size_t nAllHits = allHitsTrack.getTrackerHits().size();
+  std::vector<std::size_t> allIndices(nAllHits);
+  std::iota(allIndices.begin(), allIndices.end(), std::size_t{0});
+
+  // InitializeTrack() may move the IP reference point to the first hit: each attempt starts from this value
+  const TVector3 vpReferencePointOnEntry = m_vpReferencePoint;
+
+  // Fallback chain: {description, ordering (0 = z, 1 = trajectory, 2 = phi_local, 3 = silicon only,
+  // 4 = dominant-circle inliers of the z-based first arc, 5 = z-phi chain), no material}
+  struct FallbackAttempt {
+    std::string description;
+    int ordering;
+    bool noMaterial;
+  };
+  const std::vector<FallbackAttempt> attempts = {
+      {"the z-based first arc", 0, false},                         // 0
+      {"the trajectory-based first arc", 1, false},                // 1
+      {"the phi-based first arc", 2, false},                       // 2
+      {"the z-phi chain", 5, false},                               // 3
+      {"the dominant-circle inliers", 4, false},                   // 4
+      {"the silicon hits only", 3, false},                         // 5
+      {"the z-based first arc without material effects", 0, true}, // 6
+  };
+
+  // Hit selections already fitted (with their material setting): a repeated selection is skipped
+  std::vector<std::pair<std::vector<std::size_t>, bool>> fittedSelections;
+
+  for (const auto& attempt : attempts) {
+
+    if (showFitDiagnostics) {
+      std::cout << "GenfitTrack: fallback fit with " << attempt.description << std::endl;
+    }
+
+    // -------------------------
+    // Hit selection
+    // -------------------------
+    m_edm4hepTrack = allHitsTrack;
+    std::vector<std::size_t> selected;
+    if (attempt.ordering == 0) {
+      selected = OrderHitsByZ(allIndices, RadiusForDisplacedTracking, true);
+    } else if (attempt.ordering == 1) {
+      selected = OrderHitsByTrajectory(allIndices, RadiusForDisplacedTracking, true);
+    } else if (attempt.ordering == 2) {
+      selected = OrderHitsByPhiLocal(allIndices, RadiusForDisplacedTracking, true);
+    } else if (attempt.ordering == 5) {
+      selected = OrderHitsByZPhiLocal(allIndices, RadiusForDisplacedTracking, true);
+    } else if (attempt.ordering == 4) {
+      selected = SelectCircleInliers(OrderHitsByZ(allIndices, RadiusForDisplacedTracking, true), 3.);
+    } else {
+      const auto hits = allHitsTrack.getTrackerHits();
+      std::vector<std::size_t> siliconIndices;
+      for (std::size_t i = 0; i < nAllHits; ++i) {
+        if (hits[i].isA<edm4hep::TrackerHitPlane>()) {
+          siliconIndices.push_back(i);
+        }
+      }
+      selected = OrderByNeighbouringDistance(siliconIndices, RadiusForDisplacedTracking, false);
+    }
+
+    if (selected.size() < 3) {
+      if (showFitDiagnostics) {
+        std::cout << "GenfitTrack: " << selected.size() << " hits selected, attempt skipped" << std::endl;
+      }
+      continue;
+    }
+
+    const std::pair<std::vector<std::size_t>, bool> selection{selected, attempt.noMaterial};
+    if (std::find(fittedSelections.begin(), fittedSelections.end(), selection) != fittedSelections.end()) {
+      if (showFitDiagnostics) {
+        std::cout << "GenfitTrack: same hits as a failed attempt, attempt skipped" << std::endl;
+      }
+      continue;
+    }
+    fittedSelections.push_back(selection);
+
+    // Track with the selected hits, in the selected order
+    {
+      const auto hits = allHitsTrack.getTrackerHits();
+      m_edm4hepTrack = edm4hep::MutableTrack();
+      for (const std::size_t idx : selected) {
+        m_edm4hepTrack.addToTrackerHits(hits[idx]);
+      }
+      const auto first = hits[selected.front()].getPosition();
+      const auto last = hits[selected.back()].getPosition();
+      m_firstHitReferencePoint = TVector3(first.x * dd4hep::mm, first.y * dd4hep::mm, first.z * dd4hep::mm);
+      m_lastHitReferencePoint = TVector3(last.x * dd4hep::mm, last.y * dd4hep::mm, last.z * dd4hep::mm);
+    }
+
+    // -------------------------
+    // Seed and genfit::Track
+    // -------------------------
+    m_vpReferencePoint = vpReferencePointOnEntry;
+    try {
+      InitializeTrack(RadiusForDisplacedTracking, UseFirstHitAsReference, false, InitializationType, TrackStateLocation,
+                      Init_position, Init_momentum, std::nullopt, std::nullopt, sigma_d0, sigma_phi, omega_factor,
+                      z0_factor, sigma_tanLambda);
+      CreateGenFitTrack(particle_hypotesis, showFitDiagnostics ? 1 : 0);
+    } catch (const std::exception& e) {
+      if (showFitDiagnostics) {
+        std::cerr << "Exception during the seed of the fallback fit: " << e.what() << std::endl;
+      }
+      continue;
+    }
+
+    if (showFitDiagnostics) {
+      std::cout << "GenfitTrack: " << selected.size() << " / " << nAllHits << " hits, seed position [mm]: ("
+                << m_posInit.X() / dd4hep::mm << ", " << m_posInit.Y() / dd4hep::mm << ", "
+                << m_posInit.Z() / dd4hep::mm << "), momentum [GeV/c]: (" << m_momInit.X() << ", " << m_momInit.Y()
+                << ", " << m_momInit.Z() << "), charge " << m_chargeHypothesis << std::endl;
+    }
+
+    // -------------------------
+    // Fit (as in Fit())
+    // -------------------------
+
+    // The navigator is process-global. GeoNavigatorStateGuard saves a backup of the navigator and
+    // restores it when GeoNavigatorStateGuard is destroyed.
+    // This step initalizes the navigator with the fit seed (position and momentum).
+    GeoNavigatorStateGuard geoStateGuard;
+    TGeoNavigator* navigator = gGeoManager->GetCurrentNavigator();
+    navigator->ResetState();
+    navigator->CdTop();
+    navigator->FindNode(m_posInit.X(), m_posInit.Y(), m_posInit.Z()); // seed position, in cm
+
+    // Material effects off for this attempt, restored when the attempt ends
+    struct NoMaterialGuard {
+      genfit::MaterialEffects* effects;
+      bool active;
+      explicit NoMaterialGuard(bool on) : effects(genfit::MaterialEffects::getInstance()), active(on) {
+        if (active) {
+          effects->setNoEffects(true);
+        }
+      }
+      ~NoMaterialGuard() {
+        if (active) {
+          effects->setNoEffects(false);
+        }
+      }
+    } noMaterialGuard(attempt.noMaterial);
+
+    // Initialize the genfit fitter
+    std::unique_ptr<genfit::AbsKalmanFitter> genfitFitter = nullptr;
+
+    if (FitterType == "DAF") {
+
+      auto daf = std::make_unique<genfit::DAF>(true, 1e-3, 1e-3);
+      daf->setAnnealingScheme(Beta_init.value(), Beta_final.value(), Beta_steps.value());
+      daf->setProbCut(1e-5);
+      daf->setConvergenceDeltaWeight(1e-2);
+
+      genfitFitter = std::move(daf);
+
+    } else if (FitterType == "KALMAN") {
+
+      genfitFitter = std::make_unique<genfit::KalmanFitter>();
+
+    } else if (FitterType == "KALMAN_REF") {
+
+      genfitFitter = std::make_unique<genfit::KalmanFitterRefTrack>();
+
+    } else {
+
+      throw std::invalid_argument("Unknown fit method: " + FitterType);
+    }
+
+    genfitFitter->setDebugLvl(showFitterDiagnostics ? 1 : 0);
+
+    // Process track
+    genfit::Track genfitTrack = *m_genfitTrack;
+    genfit::AbsTrackRep* trackRep = genfitTrack.getTrackRep(0);
+
+    try {
+
+      genfitFitter->processTrackWithRep(&genfitTrack, trackRep);
+
+    } catch (const std::exception& e) {
+
+      if (showFitDiagnostics) {
+        std::cerr << "Exception during track fitting: " << e.what() << std::endl;
+      }
+      continue;
+    }
+
+    if (!genfitFitter->isTrackFitted(&genfitTrack, trackRep)) {
+      if (showFitDiagnostics) {
+        std::cout << "GenfitTrack: fit FAILED" << std::endl;
+      }
+      continue;
+    }
+
+    // Acceptance: a converged fit with a non-positive chi2 or ndf carries no fit-quality
+    // information; a fit above MaxChi2Ndf counts as failed
+    const double chi2 = genfitTrack.getFitStatus()->getChi2();
+    const double ndf = genfitTrack.getFitStatus()->getNdf();
+    if (chi2 <= 0. || ndf <= 0. || (MaxChi2Ndf > 0. && chi2 / ndf > MaxChi2Ndf)) {
+      if (showFitDiagnostics) {
+        std::cout << "GenfitTrack: fit rejected (chi2 = " << chi2 << ", ndf = " << ndf << ")" << std::endl;
+      }
+      continue;
+    }
+
+    struct PendingFittedHit {
+      TVector3 position;
+      TMatrixDSym covariance;
+      double du;
+      double dv;
+      TVector3 u;
+      TVector3 v;
+    };
+    std::vector<PendingFittedHit> pendingFittedHits;
+
+    // Hit Filtering based on measurement weights (if FitterType == "DAF" and FilterHits == true)
+    if (FilterHits.value() && FitterType == "DAF") {
+
+      int numPoints = genfitTrack.getNumPoints();
+      for (int idx = 0; idx < numPoints; idx++) {
+
+        // Retrieve the genfit::TrackPoint for this index and get its associated fitter information.
+        // Each TrackPoint can have one or more assigned measurements:
+        // - Planar measurements: typically 1 measurement
+        // - Drift chamber hits: typically 2 measurements (left and right positions)
+        //
+        // The loop iterates over all measurements to check their assigned weights and determine
+        // whether the hit should be accepted or discarded.
+        auto point_track = genfitTrack.getPoint(idx);
+        auto fitterInfo = point_track->getFitterInfo(trackRep);
+        genfit::KalmanFitterInfo* kfi = static_cast<genfit::KalmanFitterInfo*>(fitterInfo);
+
+        unsigned int nMeas = kfi->getNumMeasurements();
+        bool isAccepted = false;
+
+        for (unsigned int j = 0; j < nMeas; j++) {
+          genfit::MeasurementOnPlane* mop = kfi->getMeasurementOnPlane(j);
+          double weight = mop->getWeight();
+
+          // Weight threshold: 1e-5
+          // - Genfit assigns 1e-10 to measurements it discards.
+          // - Exception: when left and right hits are very close (within detector resolution),
+          //   both may get weight 0.5. In this case, we resolve the ambiguity by selecting the left hit.
+          if (weight > 1e-5) {
+            isAccepted = true;
+            break;
+          }
+        }
+
+        if (isAccepted) {
+          // Retrieving the fitted state averages the forward and backward Kalman
+          // states. This can fail for an otherwise fitted track when one point has
+          // an ill-conditioned covariance matrix. Do not let such a point abort the
+          // full event; omit it from the filtered-hit output instead.
+          genfit::MeasuredStateOnPlane measState;
+          try {
+            measState = kfi->getFittedState();
+          } catch (const std::exception& e) {
+            if (showFitDiagnostics) {
+              std::cerr << "Exception retrieving fitted hit state: " << e.what() << std::endl;
+            }
+            continue;
+          }
+
+          // Extract the 3D position of the fitted state
+          TVector3 pos = measState.getPos();
+
+          // Extract the measurement plane's orientation vectors
+          auto planeMeas = measState.getPlane();
+          auto U = planeMeas->getU(); // Plane u-direction
+          auto V = planeMeas->getV(); // Plane v-direction
+
+          // Extract covariance matrix in Genfit's 6D (pos+momentum) space
+          TMatrixDSym covMatrix_cm_gev = measState.get6DCov();
+
+          // Scale the covariance matrix from cm/GeV to desired mm/GeV
+          TMatrixDSym covMatrix = covMatrix_cm_gev;
+          for (int i = 0; i < 6; ++i) {
+            for (int j = 0; j < 6; ++j) {
+              double scale = 1.0;
+              bool pos_i = (i < 3);
+              bool pos_j = (j < 3);
+              if (pos_i && pos_j)
+                scale = 100.0; // position-position
+              else if (pos_i || pos_j)
+                scale = 10.0; // position-momentum
+              covMatrix(i, j) *= scale;
+            }
+          }
+
+          // Extract only the 3x3 position covariance submatrix
+          TMatrixDSym covXYZ(3);
+          for (int i = 0; i < 3; i++) {
+            for (int j = 0; j < 3; j++) {
+              covXYZ(i, j) = covMatrix(i, j);
+            }
+          }
+
+          // Convert plane axes to TVector3 for error computation
+          TVector3 u(U.X(), U.Y(), U.Z());
+          TVector3 v(V.X(), V.Y(), V.Z());
+
+          // Convert plane axes to TVectorD for similarity calculation with covariance
+          TVectorD uVec(3);
+          uVec[0] = U.X();
+          uVec[1] = U.Y();
+          uVec[2] = U.Z();
+          TVectorD vVec(3);
+          vVec[0] = V.X();
+          vVec[1] = V.Y();
+          vVec[2] = V.Z();
+
+          // Compute variances along plane directions using covariance similarity
+          double var_u = covXYZ.Similarity(uVec);
+          double var_v = covXYZ.Similarity(vVec);
+
+          // Convert variance to standard deviation (errors)
+          double err_u = std::sqrt(var_u);
+          double err_v = std::sqrt(var_v);
+
+          pendingFittedHits.push_back({pos, covXYZ, err_u, err_v, u, v});
+        }
+      }
+    }
+
+    // getFittedState() averages the forward/backward Kalman states and can throw
+    // a std::exception (e.g. an ill-conditioned covariance)
+    genfit::MeasuredStateOnPlane fittedState;
+    edm4hep::TrackState trackStateFirstHit;
+    edm4hep::TrackState trackStateLastHit;
+    edm4hep::TrackState trackStateIP;
+
+    try {
+      // TrackState at the first hit. The reference point is the corresponding
+      // digi-hit position; UpdateTrackState moves the fitted state to the
+      // transverse PCA with respect to that pivot.
+      fittedState = genfitTrack.getFittedState();
+      trackStateFirstHit = UpdateTrackState(fittedState, m_firstHitReferencePoint, edm4hep::TrackState::AtFirstHit);
+
+      // TrackState at the last hit, using the last digi-hit position as pivot.
+      fittedState = genfitTrack.getFittedState(genfitTrack.getNumPoints() - 1);
+      trackStateLastHit = UpdateTrackState(fittedState, m_lastHitReferencePoint, edm4hep::TrackState::AtLastHit);
+
+      // TrackState at the nominal IP. m_vpReferencePoint is used as pivot point
+      genfit::TrackPoint* tp = genfitTrack.getPointWithFitterInfo(0);
+      auto* fi = static_cast<genfit::KalmanFitterInfo*>(tp->getFitterInfo(trackRep));
+      fittedState = fi->getFittedState(true);
+      trackStateIP = UpdateTrackState(
+          fittedState, m_vpReferencePoint,
+          edm4hep::TrackState::AtIP); // N.B. trackState does not carry meaningful information for displaced tracks
+    } catch (const std::exception& e) {
+      if (showFitDiagnostics) {
+        std::cerr << "Exception creating the TrackStates: " << e.what() << std::endl;
+      }
+      continue;
+    }
+
+    // Commit fitted hits only after all operations that can make the fit fail have succeeded.
+    for (const auto& pendingHit : pendingFittedHits) {
+      auto hit3D = fittedHits.create();
+      hit3D.setPosition(edm4hep::Vector3d(pendingHit.position.X() / dd4hep::mm, pendingHit.position.Y() / dd4hep::mm,
+                                          pendingHit.position.Z() / dd4hep::mm));
+      hit3D.setCovMatrix({
+          static_cast<float>(pendingHit.covariance(0, 0)), // xx
+          static_cast<float>(pendingHit.covariance(1, 0)), // yx
+          static_cast<float>(pendingHit.covariance(1, 1)), // yy
+          static_cast<float>(pendingHit.covariance(2, 0)), // zx
+          static_cast<float>(pendingHit.covariance(2, 1)), // zy
+          static_cast<float>(pendingHit.covariance(2, 2))  // zz
+      });
+      hit3D.setDu(pendingHit.du);
+      hit3D.setDv(pendingHit.dv);
+      hit3D.setU({static_cast<float>(pendingHit.u.X()), static_cast<float>(pendingHit.u.Y())});
+      hit3D.setV({static_cast<float>(pendingHit.v.X()), static_cast<float>(pendingHit.v.Y())});
+
+      m_trackWithFit.addToTrackerHits(hit3D);
+    }
+
+    if (showFitDiagnostics) {
+      std::cout << "GenfitTrack: fit accepted with " << attempt.description << " (chi2 = " << chi2 << ", ndf = " << ndf
+                << ")" << std::endl;
+      std::cout << "GenfitTrack    DEBUG : TrackState at IP: D0 " << trackStateIP.D0 << " mm, Z0 " << trackStateIP.Z0
+                << " mm, phi " << trackStateIP.phi << " rad, omega " << trackStateIP.omega << " 1/mm, tanLambda "
+                << trackStateIP.tanLambda << std::endl;
+    }
+
+    // The output track keeps all the hits of the input track; only the filtered-hit track is
+    // restricted to the hits of the fit
+    m_edm4hepTrack = allHitsTrack;
+    m_edm4hepTrack.addToTrackStates(trackStateIP);
+    m_edm4hepTrack.addToTrackStates(trackStateFirstHit);
+    m_edm4hepTrack.addToTrackStates(trackStateLastHit);
+
+    m_trackWithFit.addToTrackStates(trackStateIP);
+    m_trackWithFit.addToTrackStates(trackStateFirstHit);
+    m_trackWithFit.addToTrackStates(trackStateLastHit);
+
+    m_edm4hepTrack.setChi2(chi2);
+    m_edm4hepTrack.setNdf(ndf);
+
+    m_trackWithFit.setChi2(chi2);
+    m_trackWithFit.setNdf(ndf);
+
+    return true;
+  }
+
+  m_edm4hepTrack = allHitsTrack;
+  m_edm4hepTrack.setChi2(-1);
+  m_edm4hepTrack.setNdf(-1);
+
+  m_trackWithFit.setChi2(-1);
+  m_trackWithFit.setNdf(-1);
+
+  return false;
 }
 
 /**

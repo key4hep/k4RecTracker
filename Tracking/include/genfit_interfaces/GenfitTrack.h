@@ -103,6 +103,14 @@ public:
   bool Fit(edm4hep::TrackerHitPlaneCollection& fittedHits, std::string FitterType, int debug_lvl,
            std::optional<double> Beta_init, std::optional<double> Beta_final, std::optional<int> Beta_steps,
            std::optional<bool> FilterHits);
+  bool FitFallBack(edm4hep::TrackerHitPlaneCollection& fittedHits, int particle_hypotesis, std::string FitterType,
+                   int debug_lvl, std::optional<double> Beta_init, std::optional<double> Beta_final,
+                   std::optional<int> Beta_steps, std::optional<bool> FilterHits, double MaxChi2Ndf,
+                   double RadiusForDisplacedTracking, bool UseFirstHitAsReference, int InitializationType,
+                   std::optional<int> TrackStateLocation, std::optional<TVector3> Init_position,
+                   std::optional<TVector3> Init_momentum, std::optional<double> sigma_d0,
+                   std::optional<double> sigma_phi, std::optional<double> omega_factor, std::optional<double> z0_factor,
+                   std::optional<double> sigma_tanLambda);
 
   edm4hep::MutableTrack& GetTrack_edm4hep() { return m_edm4hepTrack; }
   edm4hep::MutableTrack& GetTrackWithFit_edm4hep() { return m_trackWithFit; }
@@ -141,6 +149,25 @@ public:
     return {m_posInit, m_momInit, m_covInit, m_chargeHypothesis,
             static_cast<int>(m_edm4hepTrack.getTrackerHits().size())};
   }
+
+  // Alternative hit orderings: they take indices into the hits of m_edm4hepTrack (ordered by
+  // OrderHits) and return the same indices in a new order (cut to the first arc if KeepFirstArc).
+  // They do not change the track and are not used by the fit.
+  std::vector<std::size_t> OrderByNeighbouringDistance(const std::vector<std::size_t>& hitIndices,
+                                                       double RadiusForDisplacedTracking, bool KeepFirstArc) const;
+  std::vector<std::size_t> OrderHitsByTrajectory(const std::vector<std::size_t>& hitIndices,
+                                                 double RadiusForDisplacedTracking, bool KeepFirstArc) const;
+  std::vector<std::size_t> OrderHitsByZ(const std::vector<std::size_t>& hitIndices, double RadiusForDisplacedTracking,
+                                        bool KeepFirstArc) const;
+  std::vector<std::size_t> OrderHitsByPhiLocal(const std::vector<std::size_t>& hitIndices,
+                                               double RadiusForDisplacedTracking, bool KeepFirstArc) const;
+  // z-phi chain of the reference fitter: longest monotone phi_local chain from the anchor with
+  // steps <= MaxPhiStep [rad] and |delta r| <= RadialTolerance [mm]
+  std::vector<std::size_t> OrderHitsByZPhiLocal(const std::vector<std::size_t>& hitIndices,
+                                                double RadiusForDisplacedTracking, bool KeepFirstArc,
+                                                double MaxPhiStep = 0.5, double RadialTolerance = 5.) const;
+  // Inliers of the dominant xy circle (RANSAC) among the given hits, ordered along the circle
+  std::vector<std::size_t> SelectCircleInliers(const std::vector<std::size_t>& hitIndices, double toleranceMm) const;
 
 private:
   edm4hep::Track m_originalTrack;
