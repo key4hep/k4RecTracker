@@ -163,6 +163,7 @@ std::vector<std::size_t> GenfitTrack::OrderByNeighbouringDistance(const std::vec
   // First arc: up to the first full turn of the unwrapped angle psi, or to the sawtooth restart
   // of phi_local = |psi| near 0 before a full turn is accumulated
   if (KeepFirstArc) {
+
     // Circle fitted to the xy positions of the given hits, for the angle around its center
     std::vector<Point2D_xy> points_arc;
     points_arc.reserve(N);
@@ -189,6 +190,7 @@ std::vector<std::size_t> GenfitTrack::OrderByNeighbouringDistance(const std::vec
     double psi = 0., peak = 0.;
     auto previous = hits[ordered[0]].getPosition();
     for (std::size_t k = 1; geometricallyOrdered && k < N; ++k) {
+
       const auto current = hits[ordered[k]].getPosition();
       double dphi = std::atan2(current.y - y0, current.x - x0) - std::atan2(previous.y - y0, previous.x - x0);
       dphi -= 2. * std::numbers::pi * std::round(dphi / (2. * std::numbers::pi)); // wrap to (-pi, pi]
@@ -314,6 +316,8 @@ std::vector<std::size_t> GenfitTrack::OrderHitsByTrajectory(const std::vector<st
     }
   }
 
+  // Configurable parameters used to construct the ordering. They are hardcoded for now,
+  // as their values appear to be already optimized, but may be revisited in future tests.
   constexpr double kRTol = 15.0;           // [mm] max distance of a hit from the radius trend
   constexpr double kMaxAdvance = 1.75;     // [rad] max angular step inside a piece of curve
   constexpr double kSenseWindow = 0.5;     // [rad] angular window after the anchor for the sense
@@ -427,9 +431,11 @@ std::vector<std::size_t> GenfitTrack::OrderHitsByTrajectory(const std::vector<st
   for (const std::size_t k : seq) {
     ordered.push_back(hitIndices[k]);
   }
+
   // First arc: up to the first full turn of the unwrapped angle psi, or to the sawtooth restart
   // of phi_local = |psi| near 0 before a full turn is accumulated
   if (KeepFirstArc) {
+
     // Gate: no cut if the order is not geometrically ordered (mean |dphi| between consecutive
     // hits above 0.5 rad), since the sawtooth would then be meaningless
     double sumStep = 0.;
@@ -570,6 +576,7 @@ std::vector<std::size_t> GenfitTrack::OrderHitsByZ(const std::vector<std::size_t
   for (const std::size_t k : zOrder) {
     ordered.push_back(hitIndices[k]);
   }
+  
   // First arc: up to the first full turn of the unwrapped angle psi, or to the sawtooth restart
   // of phi_local = |psi| near 0 before a full turn is accumulated
   if (KeepFirstArc) {
