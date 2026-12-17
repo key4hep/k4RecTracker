@@ -77,7 +77,7 @@
  *
  *
  *  Author: Andrea De Vita
- *  Date  : 2025-11
+ *  Date  : 2026-12
  *
  */
 
@@ -92,10 +92,9 @@ public:
 
   ~GenfitTrack();
 
-  void InitializeTrack(double RadiusForDisplacedTracking, bool UseFirstHitAsReference, bool LimitHits,
-                       int InitializationType, std::optional<int> TrackStateLocation,
-                       std::optional<TVector3> Init_position, std::optional<TVector3> Init_momentum,
-                       std::optional<double> Epsilon, std::optional<int> Window, std::optional<double> sigma_d0,
+  void InitializeTrack(double RadiusForDisplacedTracking, bool UseFirstHitAsReference, int InitializationType,
+                       std::optional<int> TrackStateLocation, std::optional<TVector3> Init_position,
+                       std::optional<TVector3> Init_momentum, std::optional<double> sigma_d0,
                        std::optional<double> sigma_phi, std::optional<double> sigma_omega,
                        std::optional<double> sigma_z0, std::optional<double> sigma_tanLambda);
 
@@ -141,40 +140,31 @@ public:
     TVector3 Momentum;     // in GeV/c
     TMatrixDSym CovMatrix; // in cm and GeV units
     int Charge;
-    int NumHits;
   };
 
-  HelperInitialization GetInitialization() {
-
-    return {m_posInit, m_momInit, m_covInit, m_chargeHypothesis,
-            static_cast<int>(m_edm4hepTrack.getTrackerHits().size())};
-  }
-
-  // Alternative hit orderings: they take indices into the hits of m_edm4hepTrack (ordered by
-  // OrderHits) and return the same indices in a new order (cut to the first arc if KeepFirstArc).
-  // They do not change the track and are not used by the fit.
-  std::vector<std::size_t> OrderByNeighbouringDistance(const std::vector<std::size_t>& hitIndices,
-                                                       double RadiusForDisplacedTracking, bool KeepFirstArc) const;
-  std::vector<std::size_t> OrderHitsByTrajectory(const std::vector<std::size_t>& hitIndices,
-                                                 double RadiusForDisplacedTracking, bool KeepFirstArc) const;
-  std::vector<std::size_t> OrderHitsByZ(const std::vector<std::size_t>& hitIndices, double RadiusForDisplacedTracking,
-                                        bool KeepFirstArc) const;
-  std::vector<std::size_t> OrderHitsByPhiLocal(const std::vector<std::size_t>& hitIndices,
-                                               double RadiusForDisplacedTracking, bool KeepFirstArc) const;
-  // z-phi chain of the reference fitter: longest monotone phi_local chain from the anchor with
-  // steps <= MaxPhiStep [rad] and |delta r| <= RadialTolerance [mm]
-  std::vector<std::size_t> OrderHitsByZPhiLocal(const std::vector<std::size_t>& hitIndices,
-                                                double RadiusForDisplacedTracking, bool KeepFirstArc,
-                                                double MaxPhiStep = 0.5, double RadialTolerance = 5.) const;
-  // Inliers of the dominant xy circle (RANSAC) among the given hits, ordered along the circle
-  std::vector<std::size_t> SelectCircleInliers(const std::vector<std::size_t>& hitIndices, double toleranceMm) const;
+  HelperInitialization GetInitialization() { return {m_posInit, m_momInit, m_covInit, m_chargeHypothesis}; }
 
 private:
   edm4hep::Track m_originalTrack;
 
   void CheckInitialization();
-  void OrderHits(const edm4hep::Track& track, bool skipTrackOrdering);
-  void LimitNumberHits(double epsilon, int smoothWindow);
+
+  // Hit orderings: they take indices into the hits of m_originalTrack and return the same indices
+  // in a new order (cut to the first arc if KeepFirstArc), or an empty vector if they refuse the
+  // hits (too few hits, failed circle fit; FitFallBack then skips the attempt). A refused
+  // first-arc cut returns the full order. They do not change the track; the constructor orders
+  // the hits with OrderByNeighbouringDistance, FitFallBack uses all of them.
+  std::vector<std::size_t> OrderByNeighbouringDistance(const std::vector<std::size_t>& hitIndices,
+                                                       double RadiusForDisplacedTracking, bool KeepFirstArc,
+                                                       bool skipTrackOrdering) const;
+  std::vector<std::size_t> OrderHitsByTrajectory(const std::vector<std::size_t>& hitIndices,
+                                                 double RadiusForDisplacedTracking, bool KeepFirstArc) const;
+  std::vector<std::size_t> OrderHitsByZ(const std::vector<std::size_t>& hitIndices, double RadiusForDisplacedTracking,
+                                        bool KeepFirstArc) const;
+  std::vector<std::size_t> OrderHitsByPhiChain(const std::vector<std::size_t>& hitIndices,
+                                               double RadiusForDisplacedTracking, bool KeepFirstArc,
+                                               double MaxPhiStep = 0.5, double RadialTolerance = 5.) const;                                      
+  std::vector<std::size_t> SelectCircleInliers(const std::vector<std::size_t>& hitIndices, double toleranceMm) const;
 
   TMatrixDSym ComputeInitialCovarianceMatrix(double Bz, int Charge, std::optional<double> sigma_d0,
                                              std::optional<double> sigma_phi, std::optional<double> sigma_omega,
@@ -184,6 +174,11 @@ private:
 
   edm4hep::TrackState UpdateTrackState(genfit::MeasuredStateOnPlane measuredState, TVector3 referencePointCm,
                                        int location);
+
+  // Fit of the current genfit::Track and commit of the result, shared by Fit and FitFallBack
+  bool FitCore(edm4hep::TrackerHitPlaneCollection& fittedHits, const std::string& FitterType, int debug_lvl,
+               std::optional<double> Beta_init, std::optional<double> Beta_final, std::optional<int> Beta_steps,
+               std::optional<bool> FilterHits, std::optional<double> MaxChi2Ndf, bool NoMaterial);
 
   int m_signedParticleHypothesis = 211;
   int m_chargeHypothesis = 1;

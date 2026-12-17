@@ -541,15 +541,6 @@ private:
   Gaudi::Property<std::vector<double>> m_init_momentum{
       this, "InitMomentum", {0., 0., 0.}, "User-defined initial momentum [in GeV/c] for InitializationType = 3"};
 
-  Gaudi::Property<double> m_epsilon{
-      this, "Epsilon", 1e-4,
-      "Threshold to detect sign changes in the first derivative during track initialization. "
-      "Used to identify hits from the first round of the looper"};
-
-  Gaudi::Property<int> m_smoothWindow{
-      this, "SmoothWindow", 5,
-      "Number of hits used for smoothing before computing the first derivative in track initialization"};
-
   ////////////////////////////////////
   // Track Filtering and Evaluation //
   ////////////////////////////////////
@@ -647,10 +638,10 @@ private:
 
     double RadialThresholdPromptTrack_cm = m_RadialThresholdPromptTrack.value() * dd4hep::mm;
 
-    track_interface.InitializeTrack(RadialThresholdPromptTrack_cm, m_useFirstHitAsReference, false,
-                                    m_initializationType, m_trackStateLocation.value(), Init_position, Init_momentum,
-                                    m_epsilon.value(), m_smoothWindow.value(), m_sigma_d0.value(), m_sigma_phi.value(),
-                                    m_omega_factor.value(), m_z0_factor.value(), m_sigma_tanLambda.value());
+    track_interface.InitializeTrack(RadialThresholdPromptTrack_cm, m_useFirstHitAsReference, m_initializationType,
+                                    m_trackStateLocation.value(), Init_position, Init_momentum, m_sigma_d0.value(),
+                                    m_sigma_phi.value(), m_omega_factor.value(), m_z0_factor.value(),
+                                    m_sigma_tanLambda.value());
 
     auto track_init = track_interface.GetInitialization();
     const bool showDebugOutput = m_printoutLevel == uint(MSG::DEBUG) || m_printoutLevel == uint(MSG::VERBOSE);
@@ -665,7 +656,6 @@ private:
             << track_init.Momentum.Z() << ")" << endmsg;
 
     debug() << "  Charge hypothesis: " << track_init.Charge << endmsg;
-    debug() << "  Max hit for loopers: " << track_init.NumHits << endmsg;
 
     if (showDebugOutput) {
       debug() << "  Initial covariance matrix:" << endmsg;
@@ -812,9 +802,8 @@ private:
       GenfitInterface::GenfitTrack track_interface(track, m_skipTrackOrdering, m_wire_info, m_dc_decoder,
                                                    m_genfitField.get());
 
-      track_interface.InitializeTrack(RadialThresholdPromptTrack_cm, m_useFirstHitAsReference, false,
-                                      m_initializationType, m_trackStateLocation.value(), Init_position, Init_momentum,
-                                      m_epsilon.value(), m_smoothWindow.value(), m_sigma_d0.value(),
+      track_interface.InitializeTrack(RadialThresholdPromptTrack_cm, m_useFirstHitAsReference, m_initializationType,
+                                      m_trackStateLocation.value(), Init_position, Init_momentum, m_sigma_d0.value(),
                                       m_sigma_phi.value(), m_omega_factor.value(), m_z0_factor.value(),
                                       m_sigma_tanLambda.value());
 
