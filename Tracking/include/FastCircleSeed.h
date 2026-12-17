@@ -49,10 +49,6 @@ public:
     return Point2D_xy{x0_ + scale * ux, y0_ + scale * uy};
   }
 
-  // Unit tangent to the circle at pca, oriented along the direction of motion. The direction is
-  // the sign of the net angle turned around the circle center along the ordered hits
-  // (counterclockwise for a positive angle): taking it from the whole sequence, and not from a
-  // single hit, makes it robust against a misplaced hit at the start of the sequence.
   Point2D_xy tangentAtPCA(const Point2D_xy& pca, const std::vector<Point2D_xy>& orderedHits) const {
 
     double turnedAngle = 0.;

@@ -576,7 +576,7 @@ std::vector<std::size_t> GenfitTrack::OrderHitsByZ(const std::vector<std::size_t
   for (const std::size_t k : zOrder) {
     ordered.push_back(hitIndices[k]);
   }
-  
+
   // First arc: up to the first full turn of the unwrapped angle psi, or to the sawtooth restart
   // of phi_local = |psi| near 0 before a full turn is accumulated
   if (KeepFirstArc) {
