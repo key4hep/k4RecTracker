@@ -1278,7 +1278,7 @@ TMatrixDSym GenfitTrack::ComputeInitialCovarianceMatrix(double Bz, int Charge, s
  *     - Computes the point of closest approach (PCA) to a reference point.
  *     - Determines the direction of motion from the sign of the net angle turned
  *       around the circle center along the ordered hits (counterclockwise if positive),
- *       and takes the tangent at the PCA in that direction.
+ *       and takes the tangent at the PCA in that direction (FastCircleFit::tangentAtPCA).
  *
  * - Estimates the transverse momentum (pT):
  *     - Uses the relation:
@@ -1345,32 +1345,17 @@ GenfitTrack::HelperInitialization GenfitTrack::ComputeInitialParameters(double B
   FastCircleFit circle(points_xy);
 
   Point2D_xy closestPoint = circle.closestPointTo(referencePoint_xy);
-
-  // Direction of motion along the circle: the sign of the net angle turned around the circle
-  // center along the ordered hits. Taking it from the whole sequence, and not from the first
-  // two hits only, makes it robust against a misplaced hit at the start of the sequence.
-  double turnedAngle = 0.;
-  for (std::size_t i = 1; i < N; ++i) {
-    const double ax = points_xy[i - 1].x - circle.x0(), ay = points_xy[i - 1].y - circle.y0();
-    const double bx = points_xy[i].x - circle.x0(), by = points_xy[i].y - circle.y0();
-    turnedAngle += std::atan2(ax * by - ay * bx, ax * bx + ay * by);
-  }
-  const double radialX = closestPoint.x - circle.x0(), radialY = closestPoint.y - circle.y0();
-  const double radialNorm = std::sqrt(radialY * radialY + radialX * radialX);
-  Point2D_xy tangent_xy{0., 0.};
-  if (radialNorm > 0.) {
-    // counterclockwise motion for a positive turned angle
-    tangent_xy = (turnedAngle > 0.) ? Point2D_xy{-radialY / radialNorm, radialX / radialNorm}
-                                    : Point2D_xy{radialY / radialNorm, -radialX / radialNorm};
-  }
+  Point2D_xy tangent_xy = circle.tangentAtPCA(closestPoint, points_xy);
 
   double rho = circle.rho();
   double init_pT = std::abs(rho * 0.3 * Bz) / 1000.0; // 1000 is used to convert from m to mm
   TVector3 init_mom(tangent_xy.x * init_pT, tangent_xy.y * init_pT, 0.0);
 
   //  Z fit (linear s-Z): s is the signed arc length from the PCA to each hit along the direction
-  // of motion, so that b is the z at the PCA and a = dz/ds = pZ / pT
-  const double motionSign = (turnedAngle > 0.) ? 1. : -1.;
+  // of motion (+1 counterclockwise, from the tangent), so that b is the z at the PCA and
+  // a = dz/ds = pZ / pT
+  const double radialX = closestPoint.x - circle.x0(), radialY = closestPoint.y - circle.y0();
+  const double motionSign = (radialX * tangent_xy.y - radialY * tangent_xy.x > 0.) ? 1. : -1.;
   double sumS = 0.0, sumZ = 0.0, sumSZ = 0.0, sumS2 = 0.0;
   double angleFromPCA = 0.;
   double previousX = radialX, previousY = radialY;
