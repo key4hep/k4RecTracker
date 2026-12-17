@@ -227,7 +227,7 @@ std::vector<std::size_t> GenfitTrack::OrderByNeighbouringDistance(const std::vec
  *   2. The rotation direction is chosen by counting the hits within the first 0.5 rad
  *      from the anchor and within 15 mm of its radius. This tolerance is motivated
  *.     by the approximately 12 mm drift-chamber cell pitch. Counterclockwise is chosen in case of a tie.
- *   3. the next hit is the unused one with the smallest positive angular advance, up to 1.75 rad, whose 
+ *   3. the next hit is the unused one with the smallest positive angular advance, up to 1.75 rad, whose
  *      radius is within 15 mm of the radius trend of the current piece of curve (straight line in r against the angle
  *      accumulated along the piece, fitted to its last 20 hits; the mean radius of the piece
  *      while it has fewer than 5 hits);
@@ -625,7 +625,6 @@ std::vector<std::size_t> GenfitTrack::OrderHitsByZ(const std::vector<std::size_t
 /**
  * @brief Order hits along the longest monotone phi_local chain from the anchor (phi chain).
  *
- * 
  * A circle is fitted to the xy positions of the given hits. The anchor, i.e. the start of the trajectory, is the hit
  * closest to the reference point (3D distance). For each rotation sense dir = +-1:
  *   - phi_local = ((phi - phi_anchor) * dir) mod 2*pi, in [0, 2*pi), where phi is the angle
@@ -1932,8 +1931,8 @@ bool GenfitTrack::FitCore(edm4hep::TrackerHitPlaneCollection& fittedHits, const 
  * CreateGenFitTrack() and fitted by FitCore() (as in Fit(), plus the acceptance cut below and the
  * material switch). An attempt is skipped if its ordering refuses the hits (empty selection:
  * too few hits or a failed circle fit; a refused first-arc cut is not a refusal, the order is
- * then fitted with all the hits), if it selects fewer than 3 hits, if its seed cannot be computed, or if it repeats the hits (and material setting) of an
- * attempt already run (the fit is deterministic, so it would fail again).
+ * then fitted with all the hits), if it selects fewer than 3 hits, if its seed cannot be computed, or if it repeats the
+ * hits (and material setting) of an attempt already run (the fit is deterministic, so it would fail again).
  *
  * A fit is accepted if it converges with chi2 > 0, ndf > 0 and chi2/ndf <= MaxChi2Ndf (no cut if
  * MaxChi2Ndf <= 0), and if the track states at the IP, first hit and last hit can be built. The

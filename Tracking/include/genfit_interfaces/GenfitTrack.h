@@ -149,11 +149,6 @@ private:
 
   void CheckInitialization();
 
-  // Hit orderings: they take indices into the hits of m_originalTrack and return the same indices
-  // in a new order (cut to the first arc if KeepFirstArc), or an empty vector if they refuse the
-  // hits (too few hits, failed circle fit; FitFallBack then skips the attempt). A refused
-  // first-arc cut returns the full order. They do not change the track; the constructor orders
-  // the hits with OrderByNeighbouringDistance, FitFallBack uses all of them.
   std::vector<std::size_t> OrderByNeighbouringDistance(const std::vector<std::size_t>& hitIndices,
                                                        double RadiusForDisplacedTracking, bool KeepFirstArc,
                                                        bool skipTrackOrdering) const;
@@ -163,7 +158,7 @@ private:
                                         bool KeepFirstArc) const;
   std::vector<std::size_t> OrderHitsByPhiChain(const std::vector<std::size_t>& hitIndices,
                                                double RadiusForDisplacedTracking, bool KeepFirstArc,
-                                               double MaxPhiStep = 0.5, double RadialTolerance = 5.) const;                                      
+                                               double MaxPhiStep = 0.5, double RadialTolerance = 5.) const;
   std::vector<std::size_t> SelectCircleInliers(const std::vector<std::size_t>& hitIndices, double toleranceMm) const;
 
   TMatrixDSym ComputeInitialCovarianceMatrix(double Bz, int Charge, std::optional<double> sigma_d0,
