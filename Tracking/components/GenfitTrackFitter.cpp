@@ -355,7 +355,7 @@ struct GenfitTrackFitter final
         int winning_hypothesis = FindBestHypothesis(track, FittedHits, false);
 
         if (winning_hypothesis == -1) {
-          debug() << "Track " << num_tracks_event << ": fit failed for all hypotheses, trying with less hits."
+          debug() << "Track " << num_tracks_event << ": fit failed for all hypotheses, trying the fallback chain."
                   << endmsg;
         } else {
 
@@ -541,15 +541,6 @@ private:
   Gaudi::Property<std::vector<double>> m_init_momentum{
       this, "InitMomentum", {0., 0., 0.}, "User-defined initial momentum [in GeV/c] for InitializationType = 3"};
 
-  Gaudi::Property<double> m_epsilon{
-      this, "Epsilon", 1e-4,
-      "Threshold to detect sign changes in the first derivative during track initialization. "
-      "Used to identify hits from the first round of the looper"};
-
-  Gaudi::Property<int> m_smoothWindow{
-      this, "SmoothWindow", 5,
-      "Number of hits used for smoothing before computing the first derivative in track initialization"};
-
   ////////////////////////////////////
   // Track Filtering and Evaluation //
   ////////////////////////////////////
@@ -564,6 +555,11 @@ private:
       this, "RunSingleEvaluation", false,
       "If true, only the first particle hypothesis is evaluated. "
       "If false, all hypotheses are scanned and the best fit is chosen based on chi2/ndf"};
+
+  Gaudi::Property<double> m_maxChi2Ndf{
+      this, "MaxChi2Ndf", 20.,
+      "Maximum chi2/ndf of a fit accepted by the fallback chain (GenfitTrack::FitFallBack), run when the "
+      "standard fit fails. No cut if <= 0"};
 
   Gaudi::Property<bool> m_filterTrackHits{
       this, "FilterTrackHits", true,
@@ -605,7 +601,8 @@ private:
    * The procedure includes:
    *   - Initialization of the Genfit track with configurable seeding options
    *     (initial position, momentum, hit selection, and smoothing parameters)
-   *   - Execution of the track fit using the selected fitter
+   *   - Execution of the track fit using the selected fitter, or of the fallback chain
+   *     (GenfitTrack::FitFallBack) if RunFallback is true
    *   - Extraction of the fitted `edm4hep::Track`
    *   - Optional extrapolation of the track to the calorimeter surfaces if a magnetic field is present
    *   - Optional filtering of hits (e.g. using DAF weights) and storage of filtered tracks and hits
@@ -614,7 +611,7 @@ private:
    * is printed depending on the configured verbosity level.
    *
    * @param track Input reconstructed track to be processed and fitted
-   * @param LimitHits If true, limits the number of hits used during initialization
+   * @param RunFallback If true, fit with the fallback chain (GenfitTrack::FitFallBack) instead of the standard fit
    * @param particleHypothesis PDG-based hypothesis used for the track fit (affects mass/charge assumptions)
    * @param FittedTracks Output collection storing the fitted tracks
    * @param FittedTracksWithFilteredHits Output collection storing fitted tracks after hit filtering (if enabled)
@@ -627,7 +624,7 @@ private:
    * @note Calorimeter extrapolation is applied only if a non-zero magnetic field (Bz > 0) is found
    *       at the last hit position.
    */
-  bool ProcessTrack(const edm4hep::Track& track, bool LimitHits, int particleHypothesis,
+  bool ProcessTrack(const edm4hep::Track& track, bool RunFallback, int particleHypothesis,
                     edm4hep::TrackCollection& FittedTracks, edm4hep::TrackCollection& FittedTracksWithFilteredHits,
                     edm4hep::TrackerHitPlaneCollection& FittedHits, bool runCalorimeterExtrapolation) const {
 
@@ -641,10 +638,10 @@ private:
 
     double RadialThresholdPromptTrack_cm = m_RadialThresholdPromptTrack.value() * dd4hep::mm;
 
-    track_interface.InitializeTrack(RadialThresholdPromptTrack_cm, m_useFirstHitAsReference, LimitHits,
-                                    m_initializationType, m_trackStateLocation.value(), Init_position, Init_momentum,
-                                    m_epsilon.value(), m_smoothWindow.value(), m_sigma_d0.value(), m_sigma_phi.value(),
-                                    m_omega_factor.value(), m_z0_factor.value(), m_sigma_tanLambda.value());
+    track_interface.InitializeTrack(RadialThresholdPromptTrack_cm, m_useFirstHitAsReference, m_initializationType,
+                                    m_trackStateLocation.value(), Init_position, Init_momentum, m_sigma_d0.value(),
+                                    m_sigma_phi.value(), m_omega_factor.value(), m_z0_factor.value(),
+                                    m_sigma_tanLambda.value());
 
     auto track_init = track_interface.GetInitialization();
     const bool showDebugOutput = m_printoutLevel == uint(MSG::DEBUG) || m_printoutLevel == uint(MSG::VERBOSE);
@@ -659,7 +656,6 @@ private:
             << track_init.Momentum.Z() << ")" << endmsg;
 
     debug() << "  Charge hypothesis: " << track_init.Charge << endmsg;
-    debug() << "  Max hit for loopers: " << track_init.NumHits << endmsg;
 
     if (showDebugOutput) {
       debug() << "  Initial covariance matrix:" << endmsg;
@@ -672,8 +668,18 @@ private:
 
     track_interface.CreateGenFitTrack(particleHypothesis, debug_track);
 
-    bool isFit = track_interface.Fit(FittedHits, m_Fitter_type.value(), m_printoutLevel, m_Beta_init, m_Beta_final,
-                                     m_Beta_steps, m_filterTrackHits);
+    bool isFit = false;
+    if (RunFallback) {
+      isFit = track_interface.FitFallBack(FittedHits, particleHypothesis, m_Fitter_type.value(), m_printoutLevel,
+                                          m_Beta_init, m_Beta_final, m_Beta_steps, m_filterTrackHits,
+                                          m_maxChi2Ndf.value(), RadialThresholdPromptTrack_cm, m_useFirstHitAsReference,
+                                          m_initializationType, m_trackStateLocation.value(), Init_position,
+                                          Init_momentum, m_sigma_d0.value(), m_sigma_phi.value(),
+                                          m_omega_factor.value(), m_z0_factor.value(), m_sigma_tanLambda.value());
+    } else {
+      isFit = track_interface.Fit(FittedHits, m_Fitter_type.value(), m_printoutLevel, m_Beta_init, m_Beta_final,
+                                  m_Beta_steps, m_filterTrackHits);
+    }
 
     if (!isFit) {
       debug() << "Track fit FAILED for track " << num_tracks_event << endmsg;
@@ -769,7 +775,7 @@ private:
    * Fits that fail or produce invalid chi2/ndf values are ignored.
    *
    * @param track Input reconstructed track to be tested against different hypotheses
-   * @param LimitHits If true, limits the number of hits used during initialization
+   * @param RunFallback If true, fit with the fallback chain (GenfitTrack::FitFallBack) instead of the standard fit
    *
    * @return The PDG code corresponding to the best particle hypothesis.
    *         Returns -1 if no valid fit is found for any hypothesis.
@@ -779,7 +785,7 @@ private:
    * @note All fits are performed with debug output disabled and without hit filtering.
    */
   int FindBestHypothesis(const edm4hep::Track& track, edm4hep::TrackerHitPlaneCollection& fittedHits,
-                         bool LimitHits) const {
+                         bool RunFallback) const {
 
     TVector3 Init_position(m_init_position.value()[0] * dd4hep::mm, m_init_position.value()[1] * dd4hep::mm,
                            m_init_position.value()[2] * dd4hep::mm);
@@ -796,16 +802,24 @@ private:
       GenfitInterface::GenfitTrack track_interface(track, m_skipTrackOrdering, m_wire_info, m_dc_decoder,
                                                    m_genfitField.get());
 
-      track_interface.InitializeTrack(RadialThresholdPromptTrack_cm, m_useFirstHitAsReference, LimitHits,
-                                      m_initializationType, m_trackStateLocation.value(), Init_position, Init_momentum,
-                                      m_epsilon.value(), m_smoothWindow.value(), m_sigma_d0.value(),
+      track_interface.InitializeTrack(RadialThresholdPromptTrack_cm, m_useFirstHitAsReference, m_initializationType,
+                                      m_trackStateLocation.value(), Init_position, Init_momentum, m_sigma_d0.value(),
                                       m_sigma_phi.value(), m_omega_factor.value(), m_z0_factor.value(),
                                       m_sigma_tanLambda.value());
 
       track_interface.CreateGenFitTrack(pdgCode, 0);
 
-      bool isFit =
-          track_interface.Fit(fittedHits, m_Fitter_type.value(), 0, m_Beta_init, m_Beta_final, m_Beta_steps, false);
+      bool isFit = false;
+      if (RunFallback) {
+        isFit = track_interface.FitFallBack(
+            fittedHits, pdgCode, m_Fitter_type.value(), 0, m_Beta_init, m_Beta_final, m_Beta_steps, false,
+            m_maxChi2Ndf.value(), RadialThresholdPromptTrack_cm, m_useFirstHitAsReference, m_initializationType,
+            m_trackStateLocation.value(), Init_position, Init_momentum, m_sigma_d0.value(), m_sigma_phi.value(),
+            m_omega_factor.value(), m_z0_factor.value(), m_sigma_tanLambda.value());
+      } else {
+        isFit =
+            track_interface.Fit(fittedHits, m_Fitter_type.value(), 0, m_Beta_init, m_Beta_final, m_Beta_steps, false);
+      }
 
       if (!isFit)
         continue;
