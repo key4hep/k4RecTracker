@@ -49,25 +49,28 @@ public:
     return Point2D_xy{x0_ + scale * ux, y0_ + scale * uy};
   }
 
-  Point2D_xy tangentAtPCA(const Point2D_xy& pca, const Point2D_xy& nextHit) const {
+  Point2D_xy tangentAtPCA(const Point2D_xy& pca, const std::vector<Point2D_xy>& orderedHits) const {
+
+    double turnedAngle = 0.;
+    for (std::size_t i = 1; i < orderedHits.size(); ++i) {
+      const double ax = orderedHits[i - 1].x - x0_, ay = orderedHits[i - 1].y - y0_;
+      const double bx = orderedHits[i].x - x0_, by = orderedHits[i].y - y0_;
+      turnedAngle += std::atan2(ax * by - ay * bx, ax * bx + ay * by);
+    }
 
     Point2D_xy tangent;
 
     double dx = pca.x - x0_;
     double dy = pca.y - y0_;
-    double dx_next = nextHit.x - x0_;
-    double dy_next = nextHit.y - y0_;
 
-    // cross product Z component
-    double crossZ = dx * dy_next - dy * dx_next;
-    if (crossZ < 0) {
-
-      tangent.x = dy;
-      tangent.y = -dx;
-    } else {
+    if (turnedAngle > 0.) {
 
       tangent.x = -dy;
       tangent.y = dx;
+    } else {
+
+      tangent.x = dy;
+      tangent.y = -dx;
     }
 
     double norm = std::sqrt(tangent.x * tangent.x + tangent.y * tangent.y);
