@@ -958,41 +958,41 @@ bool GenfitTrack::Fit(edm4hep::TrackerHitPlaneCollection& fittedHits, std::strin
     };
     std::vector<PendingFittedHit> pendingFittedHits;
 
+    // Hits used in the fit. The genfit::TrackPoints are in the same order as the hits of m_edm4hepTrack.
+    // Each TrackPoint can have one or more assigned measurements:
+    // - Planar measurements: typically 1 measurement
+    // - Drift chamber hits: typically 2 measurements (left and right positions)
+    // A hit is used if at least one of its measurements has a weight above 1e-5:
+    // - Genfit assigns 1e-10 to measurements it discards (DAF); the Kalman fitters give weight 1 to all of them.
+    // - Exception: when left and right hits are very close (within detector resolution),
+    //   both may get weight 0.5. In this case, we resolve the ambiguity by selecting the left hit.
+    int numPoints = genfitTrack.getNumPoints();
+    m_hitsUsedInFit.assign(numPoints, false);
+    for (int idx = 0; idx < numPoints; idx++) {
+      auto point_track = genfitTrack.getPoint(idx);
+      if (!point_track->hasFitterInfo(trackRep)) {
+        continue;
+      }
+      genfit::KalmanFitterInfo* kfi = static_cast<genfit::KalmanFitterInfo*>(point_track->getFitterInfo(trackRep));
+      for (unsigned int j = 0; j < kfi->getNumMeasurements(); j++) {
+        if (kfi->getMeasurementOnPlane(j)->getWeight() > 1e-5) {
+          m_hitsUsedInFit[idx] = true;
+          break;
+        }
+      }
+    }
+
     // Hit Filtering based on measurement weights (if FitterType == "DAF" and FilterHits == true)
     if (FilterHits.value() && FitterType == "DAF") {
 
-      int numPoints = genfitTrack.getNumPoints();
       for (int idx = 0; idx < numPoints; idx++) {
 
-        // Retrieve the genfit::TrackPoint for this index and get its associated fitter information.
-        // Each TrackPoint can have one or more assigned measurements:
-        // - Planar measurements: typically 1 measurement
-        // - Drift chamber hits: typically 2 measurements (left and right positions)
-        //
-        // The loop iterates over all measurements to check their assigned weights and determine
-        // whether the hit should be accepted or discarded.
+        // Retrieve the genfit::TrackPoint for this index and get its associated fitter information
         auto point_track = genfitTrack.getPoint(idx);
         auto fitterInfo = point_track->getFitterInfo(trackRep);
         genfit::KalmanFitterInfo* kfi = static_cast<genfit::KalmanFitterInfo*>(fitterInfo);
 
-        unsigned int nMeas = kfi->getNumMeasurements();
-        bool isAccepted = false;
-
-        for (unsigned int j = 0; j < nMeas; j++) {
-          genfit::MeasurementOnPlane* mop = kfi->getMeasurementOnPlane(j);
-          double weight = mop->getWeight();
-
-          // Weight threshold: 1e-5
-          // - Genfit assigns 1e-10 to measurements it discards.
-          // - Exception: when left and right hits are very close (within detector resolution),
-          //   both may get weight 0.5. In this case, we resolve the ambiguity by selecting the left hit.
-          if (weight > 1e-5) {
-            isAccepted = true;
-            break;
-          }
-        }
-
-        if (isAccepted) {
+        if (m_hitsUsedInFit[idx]) {
           // Retrieving the fitted state averages the forward and backward Kalman
           // states. This can fail for an otherwise fitted track when one point has
           // an ill-conditioned covariance matrix. Do not let such a point abort the

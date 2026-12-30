@@ -185,6 +185,26 @@ struct GenfitTrackFitter final
                 << ". This may indicate missing drift chamber or configuration issues." << endmsg;
     }
 
+    // Decoders of the subdetector (field "system" of the cell ID) of the hits, for the subdetector hit numbers of the
+    // fitted tracks: for the wire tracker hits the decoder of its readout, for the other hits the encoding string
+    // systemEncoding or, if it is empty, the encoding of the tracker readouts in the geometry (GlobalTrackerReadoutID)
+    std::string systemEncoding = m_systemEncoding.value();
+    try {
+      if (systemEncoding.empty()) {
+        systemEncoding = m_geoSvc->getDetector()->constantAsString("GlobalTrackerReadoutID");
+      }
+      m_si_decoder = std::make_unique<dd4hep::DDSegmentation::BitFieldCoder>(systemEncoding);
+      m_indexSystem_si = m_si_decoder->index("system");
+      if (m_dc_decoder) {
+        m_indexSystem_dch = m_dc_decoder->index("system");
+      }
+    } catch (const std::exception& e) {
+      error() << "Cannot get the field system of the cell IDs of the tracker hits (systemEncoding = '"
+              << m_systemEncoding.value()
+              << "', otherwise the constant GlobalTrackerReadoutID of the geometry): " << e.what() << endmsg;
+      return StatusCode::FAILURE;
+    }
+
     // Calorimeter geometry
     // These parameters are used to propagate tracks to the
     // calorimeter surface (barrel and endcap geometry).
@@ -459,6 +479,14 @@ private:
   dd4hep::rec::WireTracker_info_struct* m_wire_info{nullptr};
   dd4hep::DDSegmentation::BitFieldCoder* m_dc_decoder{nullptr};
 
+  Gaudi::Property<std::string> m_systemEncoding{
+      this, "systemEncoding", "",
+      "Encoding string with the field system of the cell IDs of the hits of the non-wire trackers, used for the "
+      "subdetector hit numbers of the tracks; if empty, the constant GlobalTrackerReadoutID of the geometry is used"};
+  std::unique_ptr<dd4hep::DDSegmentation::BitFieldCoder> m_si_decoder;
+  int m_indexSystem_si{0};
+  int m_indexSystem_dch{0};
+
   Gaudi::Property<std::string> m_WireTracker_name{
       this, "WireTrackerName", "DCH_v2",
       "WireTrackerName in the detector description (used to retrieve Wire Tracker geometry and material information)"};
@@ -594,6 +622,58 @@ private:
   // Fit Helpers //
   /////////////////
 
+  /// Subdetector of a hit: field system of its cell ID, decoded with the decoder of the wire tracker readout for the
+  /// wire hits and with systemEncoding (or GlobalTrackerReadoutID) for the others
+  int64_t SubdetectorOfHit(const edm4hep::TrackerHit& hit) const {
+    if (hit.isA<edm4hep::SenseWireHit>() && m_dc_decoder) {
+      return m_dc_decoder->get(hit.getCellID(), m_indexSystem_dch);
+    }
+    return m_si_decoder->get(hit.getCellID(), m_indexSystem_si);
+  }
+
+  /**
+   * @brief Numbers of hits per subdetector of a fitted track, with the convention of LCIO (as in MarlinTrk and
+   *        k4Reco): index 2 * subdetector - 1 for the hits of the pattern recognition and 2 * subdetector - 2 for
+   *        the hits used in the fit, with at least 2 * 20 entries. The subdetector is the field system of the cell
+   *        ID (see SubdetectorOfHit).
+   *
+   * @param patRecTrack Input track of the fit (hits of the pattern recognition)
+   * @param fittedTrack Track given to the fit, whose hits correspond to usedInFit
+   * @param usedInFit   For each hit of fittedTrack, whether it was used in the fit
+   *
+   * @return The numbers of hits
+   */
+  std::vector<int32_t> SubdetectorHitNumbers(const edm4hep::Track& patRecTrack, const edm4hep::Track& fittedTrack,
+                                             const std::vector<bool>& usedInFit) const {
+    std::vector<int32_t> hitNumbers;
+    std::map<int64_t, int32_t> patRec, fit;
+    for (const auto& hit : patRecTrack.getTrackerHits()) {
+      ++patRec[SubdetectorOfHit(hit)];
+    }
+    const auto fittedHits = fittedTrack.getTrackerHits();
+    for (size_t i = 0; i < fittedHits.size() && i < usedInFit.size(); ++i) {
+      if (usedInFit[i]) {
+        ++fit[SubdetectorOfHit(fittedHits[i])];
+      }
+    }
+    int64_t maxSubdetector = 20;
+    if (!patRec.empty()) {
+      maxSubdetector = std::max(maxSubdetector, patRec.rbegin()->first);
+    }
+    hitNumbers.resize(2 * maxSubdetector);
+    for (const auto& [subdetector, n] : patRec) {
+      if (subdetector > 0) {
+        hitNumbers[2 * subdetector - 1] = n;
+      }
+    }
+    for (const auto& [subdetector, n] : fit) {
+      if (subdetector > 0) {
+        hitNumbers[2 * subdetector - 2] = n;
+      }
+    }
+    return hitNumbers;
+  }
+
   /**
    * @brief Process and fit a reconstructed track using Genfit, with optional hit filtering
    *        and calorimeter extrapolation.
@@ -682,6 +762,14 @@ private:
 
     auto edm4hep_track = track_interface.GetTrack_edm4hep();
 
+    // Numbers of hits per subdetector, as in LCIO: hits of the pattern recognition (input track) and hits used in
+    // the fit
+    const std::vector<int32_t> subdetectorHitNumbers =
+        SubdetectorHitNumbers(track, edm4hep_track, track_interface.GetHitsUsedInFit());
+    for (const auto num : subdetectorHitNumbers) {
+      edm4hep_track.addToSubdetectorHitNumbers(num);
+    }
+
     double Bz = 0.;
     for (auto ts : edm4hep_track.getTrackStates()) {
       if (ts.location == edm4hep::TrackState::AtLastHit) {
@@ -726,6 +814,9 @@ private:
     if (m_filterTrackHits) {
 
       auto edm4hep_track_with_fit = track_interface.GetTrackWithFit_edm4hep();
+      for (const auto num : subdetectorHitNumbers) {
+        edm4hep_track_with_fit.addToSubdetectorHitNumbers(num);
+      }
 
       if (runCalorimeterExtrapolation && Bz > 0) {
 
