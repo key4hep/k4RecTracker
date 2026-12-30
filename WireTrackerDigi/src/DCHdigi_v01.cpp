@@ -515,11 +515,12 @@ std::pair<uint32_t, std::vector<int>> DCHdigi_v01::CalculateClusters(const edm4h
       if (tmphE >= nhE)
         tmphE = nhE - 1;
       if (tmphE == nhE - 1) {
+        // These parameters only exist for the last bin
         rndCorr = myRandom.Uniform(0, 1);
-        if (rndCorr < Corrdglfrac[tmphE]) {
-          tmpCl = myRandom.Gaus(Corrdglmeang[tmphE], Corrdglsgmg[tmphE]);
+        if (rndCorr < Corrdglfrac[0]) {
+          tmpCl = myRandom.Gaus(Corrdglmeang[0], Corrdglsgmg[0]);
         } else {
-          tmpCl = myRandom.Landau(Corrdglmpvl[tmphE], Corrdglsgml[tmphE]);
+          tmpCl = myRandom.Landau(Corrdglmpvl[0], Corrdglsgml[0]);
         }
       } else {
         tmpCl = myRandom.Gaus(Corrdgmean[tmphE], Corrdgsgm[tmphE]);
